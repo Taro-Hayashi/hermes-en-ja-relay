@@ -1,0 +1,15 @@
+{
+  "name": "en-ja-relay",
+  "label": "EN-JA Relay",
+  "description": "英語推論・翻訳リレーの接続先、2分割プロンプト、動作ログの管理",
+  "icon": "Languages",
+  "version": "0.3.0",
+  "tab": {
+    "path": "/en-ja-relay",
+    "position": "end"
+  },
+  "slots": [],
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

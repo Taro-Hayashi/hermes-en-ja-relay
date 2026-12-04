@@ -1,0 +1,133 @@
+.ejr-root {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 20px 24px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  font-size: 13px;
+}
+.ejr-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ejr-title {
+  font-size: 20px;
+  font-weight: 600;
+  margin: 0 0 4px;
+}
+.ejr-sub {
+  margin: 0;
+  opacity: 0.72;
+  font-size: 12px;
+}
+.ejr-card {
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  background: var(--card, rgba(128, 128, 128, 0.04));
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ejr-card h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.ejr-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.ejr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ejr-field label {
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 0.85;
+}
+.ejr-input,
+.ejr-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+  background: var(--background, transparent);
+  color: inherit;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.ejr-textarea {
+  min-height: 92px;
+  resize: vertical;
+  line-height: 1.5;
+}
+.ejr-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.ejr-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.ejr-btn {
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.4));
+  background: transparent;
+  color: inherit;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.ejr-btn:hover:not(:disabled) {
+  background: rgba(128, 128, 128, 0.14);
+}
+.ejr-btn-primary {
+  background: var(--primary, #2563eb);
+  color: var(--primary-foreground, #ffffff);
+  border-color: transparent;
+}
+.ejr-btn-primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+.ejr-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ejr-status {
+  padding: 8px 12px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.ejr-status-err {
+  border-color: #dc2626;
+  color: #f87171;
+}
+.ejr-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.ejr-log-item {
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  padding: 8px 10px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.ejr-log-meta {
+  opacity: 0.72;
+  margin-bottom: 4px;
+}

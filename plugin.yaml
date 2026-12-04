@@ -1,0 +1,66 @@
+manifest_version: 2
+name: en-ja-relay
+version: 0.3.1
+description: "サイドバーの Capabilities で en-ja-relay を検索してトグルをオンにすると、新仕様の大きい入力欄を使用できます。"
+requires_env: []
+provides_hooks:
+  - pre_llm_call
+  - transform_llm_output
+provides_middleware:
+  - llm_request
+config_schema:
+  translator_url:
+    type: str
+    default: ""
+    label: "翻訳エンドポイント URL"
+    description: "翻訳用モデルの OpenAI 互換 API URL（例: http://127.0.0.1:8002/v1）。"
+  translator_model:
+    type: str
+    default: ""
+    label: "翻訳モデル名"
+    description: "翻訳エンドポイント側で指定するモデル ID（例: gemma4-12b-qat-q4）。"
+  translator_api_key:
+    type: secret
+    default: ""
+    label: "翻訳 API キー"
+    description: "翻訳エンドポイント用の Bearer API キー（.env に保存。認証不要なら空欄）。"
+  translator_timeout:
+    type: float
+    default: 120.0
+    label: "翻訳タイムアウト（秒）"
+    description: "翻訳モデルへの HTTP リクエスト待機上限（秒）。"
+  translator_temperature:
+    type: float
+    default: 0.2
+    label: "翻訳 Temperature"
+    description: "翻訳モデル生成時の temperature（低いほど原文に忠実）。"
+  translator_max_tokens:
+    type: int
+    default: 3072
+    label: "翻訳 最大出力トークン数"
+    description: "翻訳モデルの1回あたりの最大出力トークン数。"
+  target_language:
+    type: str
+    default: "Japanese"
+    label: "出力言語"
+    description: "ユーザーへ返す翻訳先の言語（標準は Japanese）。"
+  ignore_soul_md:
+    type: bool
+    default: true
+    label: "SOUL.md を無視してプラグイン側プロンプトを使う"
+    description: "オンにするとプロファイルの SOUL.md をメインモデルへ渡さず、下のメインモデル向け指示（空欄時は Hermes デフォルト）と英語固定ルールを使います。"
+  restore_english_history:
+    type: bool
+    default: true
+    label: "過去応答を英語原文へ復元して送る"
+    description: "オンにすると、次ターン以降のメインモデル送信時に過去の assistant 履歴を保存済みの英語原文へ戻して送ります。"
+  main_prompt:
+    type: str
+    default: ""
+    label: "メインモデル向け指示（本文）"
+    description: "実行方針や行動ルールを直接入力（英語推奨）。空欄時は Hermes 本体のデフォルト指示を使います。plugin-data/en-ja-relay/main_prompt.md でも指定できます。"
+  translator_prompt:
+    type: str
+    default: ""
+    label: "翻訳モデル向け指示（口調・性格・呼び方）"
+    description: "日本語の口調・敬語・呼び方などを直接入力。空欄時は中立な標準日本語訳になります。plugin-data/en-ja-relay/translator_prompt.md でも指定できます。"

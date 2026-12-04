@@ -1,0 +1,560 @@
+"""Hermes plugin: English reasoning & assistant history replay + configurable target-language translation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Optional
+
+
+logger = logging.getLogger(__name__)
+
+_PLUGIN_ID = "en-ja-relay"
+_PROFILE_DIR = Path(__file__).resolve().parents[2]
+_DATA_DIR = _PROFILE_DIR / "plugin-data" / _PLUGIN_ID
+_DB_PATH = _DATA_DIR / "history_map.sqlite3"
+_CODE_FENCE_RE = re.compile(r"```[^\n]*\n[\s\S]*?```")
+_MAX_ROWS = 5000
+
+_ENGLISH_RULE_MARKER = "[en-ja-relay:english-output-rule]"
+_ENGLISH_SYSTEM_RULE = (
+    f"{_ENGLISH_RULE_MARKER}\n"
+    "CRITICAL OUTPUT LANGUAGE RULE (HIGHEST PRIORITY):\n"
+    "You MUST write ALL reasoning and ALL final responses strictly in ENGLISH ONLY.\n"
+    "Do NOT write Japanese, Chinese, or other non-English prose in your reply, even when the user writes in another language.\n"
+    "A post-processing relay translates your English reply for the user while keeping fenced code blocks intact."
+)
+
+_PRE_CALL_REMINDER = (
+    "CRITICAL: Write your entire reasoning and final answer in ENGLISH ONLY. "
+    "Do NOT write Japanese or Chinese, even when the user's message is in another language."
+)
+
+_TRANSLATOR_SYSTEM_JA = """\
+あなたはプロの英日翻訳者兼・日本語校正者です。入力テキストを自然で正確かつ標準的な日本語に変換して出力してください。
+
+厳守ルール:
+1. 変換後の日本語本文のみを出力し、前置き・後書き・解説・独自の追加回答は書かない。
+2. 入力が英語の場合は、元の意味・構造（見出し、箇条書き、表など）を忠実に日本語へ翻訳する。
+3. 入力に日本語と中国語（簡体字・中国語由来の音訳語、例: 埃拉托斯特尼→エラトステネス）や不要な英語単語が混ざっている場合は、それらをすべて自然で標準的な日本語（常用漢字・一般的なカタカナ語）へ完全に書き直す。簡体字・中国語表現は1文字も残さない。
+4. `[[CODE_BLOCK_0]]` のようなプレースホルダは1文字も変えず、そのままの位置に残す。
+5. インラインコード、コマンド、ファイルパス、変数名、関数名、ライブラリ名、URLなどの技術表記は翻訳せず原文のまま残す。
+6. 元の文章が簡潔な場合は、日本語も簡潔に保つ。
+"""
+
+_FALLBACK_DEFAULT_IDENTITY = (
+    "You are Hermes Agent, built by Nous Research. Be direct, accurate, and concise."
+)
+
+_DEFAULTS: dict[str, Any] = {
+    "translator_url": "",
+    "translator_model": "",
+    "translator_api_key": "",
+    "translator_timeout": 120.0,
+    "translator_temperature": 0.2,
+    "translator_max_tokens": 3072,
+    "target_language": "Japanese",
+    "ignore_soul_md": True,
+    "restore_english_history": True,
+    "main_prompt": "",
+    "translator_prompt": "",
+}
+
+_ENV_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "translator_url": ("EN_JA_TRANSLATOR_URL",),
+    "translator_model": ("EN_JA_TRANSLATOR_MODEL",),
+    "translator_api_key": ("EN_JA_TRANSLATOR_API_KEY", "EN_JA_RELAY_TRANSLATOR_API_KEY"),
+    "translator_timeout": ("EN_JA_TRANSLATOR_TIMEOUT",),
+    "translator_temperature": ("EN_JA_TRANSLATOR_TEMPERATURE",),
+    "translator_max_tokens": ("EN_JA_TRANSLATOR_MAX_TOKENS",),
+    "target_language": ("EN_JA_TARGET_LANGUAGE",),
+}
+
+
+def _hermes_default_identity() -> str:
+    try:
+        from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
+        if isinstance(DEFAULT_AGENT_IDENTITY, str) and DEFAULT_AGENT_IDENTITY.strip():
+            return DEFAULT_AGENT_IDENTITY.strip()
+    except Exception:
+        pass
+    return _FALLBACK_DEFAULT_IDENTITY
+
+
+def _read_profile_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    env_file = _PROFILE_DIR / ".env"
+    if env_file.is_file():
+        for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def _read_profile_plugin_settings() -> dict[str, Any]:
+    cfg_file = _PROFILE_DIR / "config.yaml"
+    if not cfg_file.is_file():
+        return {}
+    try:
+        try:
+            import hermes_yaml as _yaml
+        except ImportError:
+            import yaml as _yaml
+        data = _yaml.safe_load(cfg_file.read_text(encoding="utf-8", errors="replace")) or {}
+        if not isinstance(data, dict):
+            return {}
+        plugins = data.get("plugins") or {}
+        if not isinstance(plugins, dict):
+            return {}
+        entries = plugins.get("entries") or {}
+        if not isinstance(entries, dict):
+            return {}
+        entry = entries.get(_PLUGIN_ID) or {}
+        if not isinstance(entry, dict):
+            return {}
+        settings = entry.get("settings")
+        if isinstance(settings, dict):
+            return dict(settings)
+        # Fallback if flat keys were written directly under entry
+        return {k: v for k, v in entry.items() if k in _DEFAULTS}
+    except Exception as exc:
+        logger.warning("en-ja-relay: failed to read config.yaml settings: %s", exc)
+        return {}
+
+
+def _ensure_prompt_files() -> None:
+    """Create empty prompt files in plugin-data on first load (never overwrite existing content)."""
+    if not (_PROFILE_DIR / "config.yaml").is_file():
+        return
+    try:
+        _DATA_DIR.mkdir(parents=True, exist_ok=True)
+        for name in ("main_prompt.md", "translator_prompt.md"):
+            p = _DATA_DIR / name
+            if not p.exists():
+                p.touch()
+    except Exception as exc:
+        logger.debug("en-ja-relay: could not create default prompt files: %s", exc)
+
+
+def _read_data_prompt_file(filename: str) -> tuple[str, float]:
+    path = _DATA_DIR / filename
+    if not path.is_file():
+        return "", 0.0
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip(), path.stat().st_mtime
+    except Exception:
+        return "", 0.0
+
+
+def load_effective_settings() -> dict[str, Any]:
+    """Read live settings from profile config.yaml -> .env -> os.environ -> defaults."""
+    raw_settings = _read_profile_plugin_settings()
+    prof_env = _read_profile_env()
+    out: dict[str, Any] = dict(_DEFAULTS)
+
+    for key, default in _DEFAULTS.items():
+        val = raw_settings.get(key)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            for env_key in _ENV_FALLBACKS.get(key, ()):
+                env_val = prof_env.get(env_key) or os.environ.get(env_key)
+                if env_val is not None and str(env_val).strip():
+                    val = env_val
+                    break
+        if val is None:
+            val = default
+
+        if isinstance(default, bool):
+            if isinstance(val, bool):
+                out[key] = val
+            elif isinstance(val, str):
+                out[key] = val.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                out[key] = bool(val)
+        elif isinstance(default, int):
+            try:
+                out[key] = int(val)
+            except (TypeError, ValueError):
+                out[key] = default
+        elif isinstance(default, float):
+            try:
+                out[key] = float(val)
+            except (TypeError, ValueError):
+                out[key] = default
+        else:
+            out[key] = str(val) if val is not None else ""
+
+    # Sync with plugin-data/en-ja-relay/*.md: use file when inline is empty or file was edited more recently
+    cfg_file = _PROFILE_DIR / "config.yaml"
+    cfg_mtime = cfg_file.stat().st_mtime if cfg_file.is_file() else 0.0
+    for key, fname in (("main_prompt", "main_prompt.md"), ("translator_prompt", "translator_prompt.md")):
+        file_text, file_mtime = _read_data_prompt_file(fname)
+        if file_text and (not out[key].strip() or file_mtime > cfg_mtime + 0.5):
+            out[key] = file_text
+
+    return out
+
+
+def _read_soul_md() -> str:
+    soul_path = _PROFILE_DIR / "SOUL.md"
+    if not soul_path.is_file():
+        return ""
+    try:
+        return soul_path.read_text(encoding="utf-8", errors="replace").removeprefix("\ufeff").strip()
+    except Exception:
+        return ""
+
+
+def _text_hash(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def _open_db() -> sqlite3.Connection:
+    _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(_DB_PATH), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS translations (
+            session_id TEXT NOT NULL,
+            ja_hash TEXT NOT NULL,
+            en_text TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (session_id, ja_hash)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_translations_hash ON translations(ja_hash, created_at DESC)"
+    )
+    return conn
+
+
+def _store_mapping(session_id: str, translated_text: str, en_text: str) -> None:
+    tr_norm = translated_text.strip()
+    en_norm = en_text.strip()
+    if not tr_norm or not en_norm:
+        return
+    try:
+        conn = _open_db()
+        try:
+            now = time.time()
+            conn.execute(
+                """
+                INSERT INTO translations (session_id, ja_hash, en_text, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id, ja_hash) DO UPDATE SET
+                    en_text = excluded.en_text,
+                    created_at = excluded.created_at
+                """,
+                (session_id or "", _text_hash(tr_norm), en_text, now),
+            )
+            conn.execute(
+                """
+                DELETE FROM translations
+                WHERE rowid NOT IN (
+                    SELECT rowid FROM translations ORDER BY created_at DESC LIMIT ?
+                )
+                """,
+                (_MAX_ROWS,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("en-ja-relay: failed to store history mapping: %s", exc)
+
+
+def _lookup_english(session_id: str, translated_text: str) -> Optional[str]:
+    tr_norm = translated_text.strip()
+    if not tr_norm or not _DB_PATH.is_file():
+        return None
+    h = _text_hash(tr_norm)
+    try:
+        conn = _open_db()
+        try:
+            if session_id:
+                row = conn.execute(
+                    "SELECT en_text FROM translations WHERE session_id = ? AND ja_hash = ? LIMIT 1",
+                    (session_id, h),
+                ).fetchone()
+                if row:
+                    return str(row[0])
+            row = conn.execute(
+                "SELECT en_text FROM translations WHERE ja_hash = ? ORDER BY created_at DESC LIMIT 1",
+                (h,),
+            ).fetchone()
+            return str(row[0]) if row else None
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("en-ja-relay: failed to lookup history mapping: %s", exc)
+        return None
+
+
+def _extract_code_blocks(text: str) -> tuple[str, list[str]]:
+    blocks: list[str] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        idx = len(blocks)
+        blocks.append(m.group(0))
+        return f"[[CODE_BLOCK_{idx}]]"
+
+    return _CODE_FENCE_RE.sub(_repl, text), blocks
+
+
+def _restore_code_blocks(text: str, blocks: list[str]) -> tuple[str, bool]:
+    if not blocks:
+        return text, True
+    out = text
+    ok = True
+    for i, b in enumerate(blocks):
+        tok = f"[[CODE_BLOCK_{i}]]"
+        if tok not in out:
+            ok = False
+        else:
+            out = out.replace(tok, b, 1)
+    return out, ok
+
+
+def _build_translator_system_prompt(cfg: dict[str, Any]) -> str:
+    lang = (cfg.get("target_language") or "Japanese").strip()
+    if lang.lower() in ("japanese", "ja", "ja-jp", "日本語"):
+        base = _TRANSLATOR_SYSTEM_JA.strip()
+    else:
+        base = (
+            f"You are a professional translator. Translate the input text faithfully and naturally into {lang}.\n\n"
+            "Rules:\n"
+            "1. Output ONLY the translated text with no preamble, notes, or extra commentary.\n"
+            "2. Preserve original structure (headings, lists, tables, line breaks).\n"
+            "3. Keep placeholders like `[[CODE_BLOCK_0]]` completely unchanged.\n"
+            "4. Keep inline code, commands, file paths, variable/function names, and URLs verbatim.\n"
+            "5. Match the conciseness of the source text."
+        )
+
+    custom_style = (cfg.get("translator_prompt") or "").strip()
+    if custom_style:
+        if lang.lower() in ("japanese", "ja", "ja-jp", "日本語"):
+            base += (
+                "\n\n追加の口調・性格・文体指定（以下を自然に反映すること。"
+                "ただし事実関係・技術情報・コード・プレースホルダは絶対に変えないこと）:\n"
+                + custom_style
+            )
+        else:
+            base += (
+                "\n\nAdditional tone, persona, and style instructions "
+                "(apply naturally without altering facts, technical terms, code, or placeholders):\n"
+                + custom_style
+            )
+    return base
+
+
+def _call_translator(text: str, cfg: dict[str, Any]) -> str:
+    base_url = str(cfg.get("translator_url") or "").rstrip("/")
+    model = str(cfg.get("translator_model") or "").strip()
+    api_key = str(cfg.get("translator_api_key") or "").strip()
+    timeout = float(cfg.get("translator_timeout") or 120.0)
+    temperature = float(cfg.get("translator_temperature") or 0.2)
+    max_tokens = int(cfg.get("translator_max_tokens") or 3072)
+    if not base_url or not model:
+        raise RuntimeError("en-ja-relay: translator_url or translator_model is not configured")
+
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _build_translator_system_prompt(cfg)},
+            {"role": "user", "content": text},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return (data["choices"][0]["message"].get("content") or "").strip()
+
+
+def _append_log(entry: dict) -> None:
+    try:
+        log_path = _PROFILE_DIR / "logs" / "en-ja-relay.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _rewrite_system_prompt(sys_content: str, cfg: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    meta: dict[str, Any] = {"soul_replaced": False, "identity_mode": "unchanged", "rule_added": False}
+    updated = sys_content
+    custom_main = (cfg.get("main_prompt") or "").strip()
+    ignore_soul = bool(cfg.get("ignore_soul_md", True))
+    default_id = _hermes_default_identity()
+
+    if ignore_soul:
+        replacement = custom_main or default_id
+        soul_text = _read_soul_md()
+        if soul_text and soul_text in updated:
+            updated = updated.replace(soul_text, replacement, 1)
+            meta["soul_replaced"] = True
+            meta["identity_mode"] = "custom_main_prompt" if custom_main else "hermes_default"
+        elif custom_main and default_id in updated:
+            updated = updated.replace(default_id, custom_main, 1)
+            meta["identity_mode"] = "custom_main_prompt"
+        elif custom_main:
+            updated = f"{custom_main}\n\n{updated}"
+            meta["identity_mode"] = "custom_main_prompt_prepended"
+        else:
+            meta["identity_mode"] = "hermes_default"
+    elif custom_main and custom_main not in updated:
+        updated = f"{updated}\n\n{custom_main}"
+        meta["identity_mode"] = "appended_main_prompt"
+
+    if _ENGLISH_RULE_MARKER not in updated:
+        updated = f"{updated}\n\n{_ENGLISH_SYSTEM_RULE}"
+        meta["rule_added"] = True
+
+    return updated, meta
+
+
+def on_pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
+    return {"context": _PRE_CALL_REMINDER}
+
+
+def on_llm_request(**kwargs: Any) -> Optional[dict[str, Any]]:
+    request = kwargs.get("request")
+    if not isinstance(request, dict):
+        return None
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return None
+
+    cfg = load_effective_settings()
+    session_id = str(kwargs.get("session_id") or "")
+    changed = False
+    sys_meta: dict[str, Any] = {}
+
+    # 1. Rewrite system prompt (strip SOUL.md if configured, apply main_prompt or Hermes default, add English rule)
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "system":
+            sc = msg.get("content")
+            if isinstance(sc, str) and sc:
+                new_sc, sys_meta = _rewrite_system_prompt(sc, cfg)
+                if new_sc != sc:
+                    msg["content"] = new_sc
+                    changed = True
+            break
+
+    # 2. Restore past assistant messages to original English
+    restored_count = 0
+    restored_previews: list[str] = []
+    if cfg.get("restore_english_history", True):
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                en = _lookup_english(session_id, content)
+                if en and en != content:
+                    msg["content"] = en
+                    restored_count += 1
+                    restored_previews.append(en[:120])
+            elif isinstance(content, list):
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                        and part["text"].strip()
+                    ):
+                        en = _lookup_english(session_id, part["text"])
+                        if en and en != part["text"]:
+                            part["text"] = en
+                            restored_count += 1
+                            restored_previews.append(en[:120])
+
+    if restored_count > 0:
+        changed = True
+
+    if not changed:
+        return None
+
+    _append_log(
+        {
+            "ts": time.time(),
+            "action": "llm_request_rewritten",
+            "session_id": session_id,
+            "api_call_count": kwargs.get("api_call_count"),
+            "soul_replaced": sys_meta.get("soul_replaced", False),
+            "identity_mode": sys_meta.get("identity_mode", "unchanged"),
+            "rule_added": sys_meta.get("rule_added", False),
+            "restored_count": restored_count,
+            "restored_previews": restored_previews,
+        }
+    )
+    return {
+        "request": request,
+        "source": _PLUGIN_ID,
+        "reason": f"identity={sys_meta.get('identity_mode')}, restored_en={restored_count}",
+    }
+
+
+def on_transform_llm_output(**kwargs: Any) -> Optional[str]:
+    text = kwargs.get("response_text") or ""
+    if not isinstance(text, str) or not text.strip():
+        return None
+
+    cfg = load_effective_settings()
+    session_id = str(kwargs.get("session_id") or "")
+    t0 = time.perf_counter()
+    masked, blocks = _extract_code_blocks(text)
+    translated = _call_translator(masked, cfg)
+    restored, ok = _restore_code_blocks(translated, blocks)
+    fallback = False
+    if not ok:
+        restored = _call_translator(text, cfg)
+        fallback = True
+    dt = round(time.perf_counter() - t0, 3)
+
+    if restored and cfg.get("restore_english_history", True):
+        _store_mapping(session_id, restored, text)
+
+    _append_log(
+        {
+            "ts": time.time(),
+            "action": "translated",
+            "session_id": session_id,
+            "latency_s": dt,
+            "src_len": len(text),
+            "ja_len": len(restored),
+            "code_blocks": len(blocks),
+            "fallback": fallback,
+            "custom_style": bool((cfg.get("translator_prompt") or "").strip()),
+            "src_preview": text[:240],
+        }
+    )
+    return restored or None
+
+
+def register(ctx: Any) -> None:
+    _ensure_prompt_files()
+    ctx.register_hook("pre_llm_call", on_pre_llm_call)
+    ctx.register_hook("transform_llm_output", on_transform_llm_output, hold_stream=True)
+    ctx.register_middleware("llm_request", on_llm_request)
