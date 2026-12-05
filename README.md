@@ -29,11 +29,11 @@ AIにここのURLを渡してお願いするのが一番簡単です。
 ![Capabilities での EN-JA Relay トグル有効化](img/enable-ui.png)
 
 2. **Settings → Plugins → EN-JA Relay** を開くと設定画面になります。
-
-![EN-JA Relay 専用設定画面](img/settings-ui.png)
 > [!NOTE]
-> 日本語に引っ張られないように、Soul.mdは無視する設定になっています。
+> Soul.mdの日本語用指示に引っ張られないように、Soul.mdは無視する設定になっています。
 > 設定画面で思考や判断に対する指示(メインモデル用)と、口調や性格に対する指示（翻訳モデル用）に分けて設定してください。
+![EN-JA Relay 専用設定画面](img/settings-ui.png)
+
 
 ## CLI からの導入と設定
 
