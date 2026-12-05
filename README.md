@@ -66,6 +66,54 @@ hermes plugins config en-ja-relay
 | `main_prompt` | `str` | `""` | メインモデル向け実行方針・行動指示（空欄時は Hermes デフォルト） |
 | `translator_prompt` | `str` | `""` | 翻訳モデル向け口調・性格・呼び方（空欄時は中立な標準翻訳） |
 
+## AI エージェント向けセットアップ手順
+
+ユーザーからこのリポジトリの URL を渡されて導入・設定を依頼された AI エージェント（Hermes 自身、Gemini、Claude Code、Codex 等）は、以下の手順に従ってください。
+
+### 1. インストールと有効化
+
+```bash
+hermes plugins install Taro-Hayashi/hermes-en-ja-relay
+hermes plugins enable en-ja-relay
+```
+
+特定プロファイルへ入れる場合は `hermes -p <profile> ...` を使用してください。
+
+### 2. 非対話環境での最小設定（`config.yaml` / `.env`）
+
+`hermes plugins config en-ja-relay` は対話式のため、非対話シェルから設定する場合は対象プロファイルの `config.yaml` へ以下を追記してください。
+
+```yaml
+plugins:
+  enabled:
+    - en-ja-relay
+  entries:
+    en-ja-relay:
+      settings:
+        translator_url: "http://127.0.0.1:8002/v1"
+        translator_model: "gemma4-12b-qat-q4"
+        target_language: "Japanese"
+        ignore_soul_md: true
+        restore_english_history: true
+```
+
+- 翻訳エンドポイントに認証が必要な場合のみ、プロファイルの `.env` に `EN_JA_RELAY_TRANSLATOR_API_KEY=<key>` を設定します（`config.yaml` には書かないこと）。クラウド LLM 経由で作業している場合は、API キーはユーザー自身が `hermes plugins config en-ja-relay` または Web UI から入力するよう案内してください。
+- Web / Desktop UI で大きな複数行テキストエリアを使いたい場合は、サイドバーの `Capabilities → Plugins` で `en-ja-relay` の UI（Desktop）側トグルをオンにするようユーザーへ案内してください。
+
+### 3. 既存の `SOUL.md` がある場合のプロンプト 2 分割ルール
+
+対象プロファイルにユーザー独自の `SOUL.md` がある場合は、次のように 2 分割して移行してください。
+
+1. **既存の `SOUL.md` 本体は削除・上書きせずそのまま残す**（`ignore_soul_md: true` によりプラグイン有効中だけ無視され、無効化すれば元の運用へ戻せるため）。
+2. `SOUL.md` の内容を読み、次の 2 ファイルへ分類する：
+   - **`plugin-data/en-ja-relay/main_prompt.md`（英語で記述）**: 実行方針、行動ルール、ツール運用の注意点、判断基準、簡潔さなど、**思考と行動に影響する指示**。
+     - 「日本語で答える」といった出力言語指定はここへ含めない（プラグインが自動で英語固定ルールを付与するため）。
+   - **`plugin-data/en-ja-relay/translator_prompt.md`（日本語で記述）**: 口調、敬語／タメ口、一人称、ユーザーの呼び方、語尾、文体、キャラクター設定など、**表現とトーンに関わる指示**。
+     - 事実関係・技術情報・コードブロックを変えない前提で自然に適用されるよう簡潔にまとめる。
+3. 既存の `SOUL.md` が Hermes 標準のまま、または未作成の場合は、両ファイルとも空のままにする（メインは Hermes デフォルト＋英語固定、翻訳は中立な標準日本語訳が使われる）。
+4. **分割案を作成したら、ファイルへ書き込む前に必ずユーザーへ提示して確認を取る。**
+5. 反映後は `hermes plugins doctor en-ja-relay` でエラーがないことを確認する（設定ファイルと `.md` は毎ターン読み込まれるため、書き換え後のプラグイン再起動は不要）。
+
 ## 動作確認・ログ
 
 翻訳の所要時間、英語原文プレビュー、履歴復元の件数はプロファイル配下の `logs/en-ja-relay.jsonl` に記録されます。
