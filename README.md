@@ -10,6 +10,7 @@ Qwen4の日本語を修正するために作ったHermes Agent 向けのプラ�
 ![プラグイン有無の出力比較](img/before-after.png)
 
 ## Web / Desktop UI からの導入と設定
+AIにここのURLを渡してお願いするのが一番簡単です。
 
 ### 1. インストール
 
@@ -28,7 +29,6 @@ Qwen4の日本語を修正するために作ったHermes Agent 向けのプラ�
 ![Capabilities での EN-JA Relay トグル有効化](img/enable-ui.png)
 
 2. **Settings → Plugins → EN-JA Relay** を開くと、大きな複数行テキストエリアで 2 分割プロンプト（メインモデル向け指示／翻訳モデル向け口調・性格）を編集できる専用画面が表示されます。翻訳テストや動作ログ確認もこの画面から行えます。
-   - ※従来の 1 行入力フォームも左メニューの **Agent settings** から開けます。
 
 ![EN-JA Relay 専用設定画面](img/settings-ui.png)
 
