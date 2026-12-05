@@ -2,6 +2,12 @@
 
 Hermes Agent 向けのプラグインです。メインモデル（例: Qwen4 などのローカル推論モデル）の思考・ツール呼び出し・会話履歴を英語に保ったまま、ユーザーへ返す最終応答だけを専用の翻訳モデル（例: Gemma 4 などの OpenAI 互換エンドポイント）で自然な日本語へ変換します。
 
+### 出力比較（Qwen4-35B-A3B）
+
+左がプラグインなし（英語の思考漏れや中国語・簡体字の混入が発生）、右が `en-ja-relay` 適用後（英語推論＋日本語翻訳）の出力です。
+
+![プラグイン有無の出力比較](img/before-after.png)
+
 ## 主な機能
 
 - **最終応答のみの日本語変換**: `transform_llm_output`（`hold_stream=True`）を使い、ツール実行ループ完了後の最終応答だけを翻訳モデルへ渡します。中間のツール呼び出しには翻訳が入らないため遅延を抑えられます。
@@ -13,6 +19,18 @@ Hermes Agent 向けのプラグインです。メインモデル（例: Qwen4 �
 - **再起動不要の設定反映**: CLI（`hermes plugins config`）、Web/Desktop 設定画面、`plugin-data/en-ja-relay/*.md` のいずれから変更しても次のターンから即反映されます。
 
 ## インストール
+
+### Web / Desktop UI からインストールする
+
+1. サイドバーの **Capabilities** → **Plugins** タブを開き、右上の **Install from Git** をクリックします。
+
+![Plugins タブの Install from Git](img/install-step1.png)
+
+2. Repository 欄に `https://github.com/Taro-Hayashi/hermes-en-ja-relay.git` を入力し、**リポジトリを確認** をクリックしてインストールします。
+
+![Install plugin ダイアログ](img/install-step2.png)
+
+### CLI からインストールする
 
 ```bash
 hermes plugins install Taro-Hayashi/hermes-en-ja-relay
@@ -38,8 +56,14 @@ hermes plugins config en-ja-relay
 
 ### 2. Hermes Web / Desktop UI から設定する
 
-- **標準設定画面**: `Settings → Plugins → en-ja-relay` から全項目を設定できます。
-- **大きい入力欄・翻訳テスト・ログ閲覧付きの専用設定画面**: サイドバーの `Capabilities → Plugins` で `en-ja-relay` を検索し、UI（Desktop）側のトグルをオンにすると、`Settings → Plugins → EN-JA Relay` で複数行の大きなテキストエリアや翻訳テストボタンを使用できます。
+1. サイドバーの **Capabilities** → **Plugins** で `en-ja` を検索し、**EN-JA Relay** のトグルを **On** にします。
+
+![Capabilities での EN-JA Relay トグル有効化](img/enable-ui.png)
+
+2. **Settings → Plugins → EN-JA Relay** を開くと、大きな複数行テキストエリアで 2 分割プロンプト（メインモデル向け指示／翻訳モデル向け口調・性格）を編集できる専用画面が表示されます。翻訳テストや動作ログ確認もこの画面から行えます。
+   - ※従来の 1 行入力フォームも左メニューの **Agent settings** から開けます。
+
+![EN-JA Relay 専用設定画面](img/settings-ui.png)
 
 ### 3. `.md` ファイルでプロンプトを直接編集する
 
@@ -135,6 +159,8 @@ hermes plugins validate ~/.hermes/plugins/en-ja-relay
 hermes plugins update en-ja-relay
 hermes plugins remove en-ja-relay
 ```
+
+※アンインストール後も稼働中の Hermes gateway に古いプラグインがメモリ上残る場合があるため、完全に停止するには `hermes gateway restart` を実行してください。
 
 ## ライセンス
 
