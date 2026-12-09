@@ -1,27 +1,25 @@
-"""Hermes plugin: English reasoning & assistant history replay + configurable target-language translation."""
+"""Hermes plugin: English reasoning & assistant history replay with configurable output translation."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
-import os
 import re
 import sqlite3
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-
 logger = logging.getLogger(__name__)
 
 _PLUGIN_ID = "en-ja-relay"
-_PROFILE_DIR = Path(__file__).resolve().parents[2]
-_DATA_DIR = _PROFILE_DIR / "plugin-data" / _PLUGIN_ID
-_DB_PATH = _DATA_DIR / "history_map.sqlite3"
+_DB_FILENAME = "history_map.sqlite3"
 _CODE_FENCE_RE = re.compile(r"```[^\n]*\n[\s\S]*?```")
 _MAX_ROWS = 5000
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 
 _ENGLISH_RULE_MARKER = "[en-ja-relay:english-output-rule]"
 _ENGLISH_SYSTEM_RULE = (
@@ -49,7 +47,7 @@ _TRANSLATOR_SYSTEM_JA = """\
 6. 元の文章が簡潔な場合は、日本語も簡潔に保つ。
 """
 
-_FALLBACK_DEFAULT_IDENTITY = (
+_DEFAULT_AGENT_IDENTITY = (
     "You are Hermes Agent, built by Nous Research. Be direct, accurate, and concise."
 )
 
@@ -67,10 +65,10 @@ _DEFAULTS: dict[str, Any] = {
     "translator_prompt": "",
 }
 
-_ENV_FALLBACKS: dict[str, tuple[str, ...]] = {
+_SECRET_ENV_NAMES: dict[str, tuple[str, ...]] = {
     "translator_url": ("EN_JA_TRANSLATOR_URL",),
     "translator_model": ("EN_JA_TRANSLATOR_MODEL",),
-    "translator_api_key": ("EN_JA_TRANSLATOR_API_KEY", "EN_JA_RELAY_TRANSLATOR_API_KEY"),
+    "translator_api_key": ("EN_JA_RELAY_TRANSLATOR_API_KEY", "EN_JA_TRANSLATOR_API_KEY"),
     "translator_timeout": ("EN_JA_TRANSLATOR_TIMEOUT",),
     "translator_temperature": ("EN_JA_TRANSLATOR_TEMPERATURE",),
     "translator_max_tokens": ("EN_JA_TRANSLATOR_MAX_TOKENS",),
@@ -78,68 +76,106 @@ _ENV_FALLBACKS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _hermes_default_identity() -> str:
+def _profile_dir() -> Path:
     try:
-        from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
-        if isinstance(DEFAULT_AGENT_IDENTITY, str) and DEFAULT_AGENT_IDENTITY.strip():
-            return DEFAULT_AGENT_IDENTITY.strip()
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home())
+    except ImportError:
+        return Path(__file__).resolve().parents[2]
+
+
+def _data_dir(*, create: bool = False) -> Path:
+    if create:
+        try:
+            from plugins.plugin_storage import plugin_data_dir
+
+            return plugin_data_dir(_PLUGIN_ID)
+        except ImportError:
+            pass
+        d = _profile_dir() / "plugin-data" / _PLUGIN_ID
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    return _profile_dir() / "plugin-data" / _PLUGIN_ID
+
+
+def _db_path() -> Path:
+    return _data_dir(create=False) / _DB_FILENAME
+
+
+def _log_path() -> Path:
+    return _profile_dir() / "logs" / f"{_PLUGIN_ID}.jsonl"
+
+
+def _get_secret(name: str) -> Optional[str]:
+    """Read a secret or profile-scoped env value through Hermes's secret_scope."""
+    try:
+        from agent.secret_scope import get_secret
+
+        return get_secret(name)
+    except ImportError:
+        return None
+    except Exception as exc:
+        logger.debug("en-ja-relay: get_secret(%s) unavailable: %s", name, exc)
+        return None
+
+
+def _redact_text(text: str) -> str:
+    if not text:
+        return text
+    try:
+        from agent.redact import redact_sensitive_text
+
+        return redact_sensitive_text(text, force=True)
     except Exception:
-        pass
-    return _FALLBACK_DEFAULT_IDENTITY
-
-
-def _read_profile_env() -> dict[str, str]:
-    env: dict[str, str] = {}
-    env_file = _PROFILE_DIR / ".env"
-    if env_file.is_file():
-        for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
-    return env
+        return text
 
 
 def _read_profile_plugin_settings() -> dict[str, Any]:
-    cfg_file = _PROFILE_DIR / "config.yaml"
-    if not cfg_file.is_file():
-        return {}
+    data: Any = None
     try:
-        try:
-            import hermes_yaml as _yaml
-        except ImportError:
-            import yaml as _yaml
-        data = _yaml.safe_load(cfg_file.read_text(encoding="utf-8", errors="replace")) or {}
-        if not isinstance(data, dict):
-            return {}
-        plugins = data.get("plugins") or {}
-        if not isinstance(plugins, dict):
-            return {}
-        entries = plugins.get("entries") or {}
-        if not isinstance(entries, dict):
-            return {}
-        entry = entries.get(_PLUGIN_ID) or {}
-        if not isinstance(entry, dict):
-            return {}
-        settings = entry.get("settings")
-        if isinstance(settings, dict):
-            return dict(settings)
-        # Fallback if flat keys were written directly under entry
-        return {k: v for k, v in entry.items() if k in _DEFAULTS}
+        from hermes_cli.config import load_config_readonly
+
+        data = load_config_readonly()
+    except ImportError:
+        cfg_file = _profile_dir() / "config.yaml"
+        if cfg_file.is_file():
+            try:
+                from hermes_yaml import safe_load
+
+                data = safe_load(cfg_file.read_text(encoding="utf-8", errors="replace"))
+            except Exception as exc:
+                logger.warning("en-ja-relay: failed to read config.yaml settings: %s", exc)
+                return {}
     except Exception as exc:
-        logger.warning("en-ja-relay: failed to read config.yaml settings: %s", exc)
+        logger.warning("en-ja-relay: failed to read Hermes config: %s", exc)
         return {}
+
+    if not isinstance(data, dict):
+        return {}
+    plugins = data.get("plugins") or {}
+    if not isinstance(plugins, dict):
+        return {}
+    entries = plugins.get("entries") or {}
+    if not isinstance(entries, dict):
+        return {}
+    entry = entries.get(_PLUGIN_ID) or {}
+    if not isinstance(entry, dict):
+        return {}
+    settings = entry.get("settings")
+    if isinstance(settings, dict):
+        return dict(settings)
+    return {k: v for k, v in entry.items() if k in _DEFAULTS}
 
 
 def _ensure_prompt_files() -> None:
-    """Create empty prompt files in plugin-data on first load (never overwrite existing content)."""
-    if not (_PROFILE_DIR / "config.yaml").is_file():
+    """Create empty prompt override files in plugin-data on first load without overwriting."""
+    if not (_profile_dir() / "config.yaml").is_file():
         return
     try:
-        _DATA_DIR.mkdir(parents=True, exist_ok=True)
+        data_dir = _data_dir(create=True)
         for name in ("main_prompt.md", "translator_prompt.md"):
-            p = _DATA_DIR / name
+            p = data_dir / name
             if not p.exists():
                 p.touch()
     except Exception as exc:
@@ -147,7 +183,7 @@ def _ensure_prompt_files() -> None:
 
 
 def _read_data_prompt_file(filename: str) -> tuple[str, float]:
-    path = _DATA_DIR / filename
+    path = _data_dir(create=False) / filename
     if not path.is_file():
         return "", 0.0
     try:
@@ -157,16 +193,15 @@ def _read_data_prompt_file(filename: str) -> tuple[str, float]:
 
 
 def load_effective_settings() -> dict[str, Any]:
-    """Read live settings from profile config.yaml -> .env -> os.environ -> defaults."""
+    """Read live settings from Hermes config -> secret_scope -> defaults -> prompt files."""
     raw_settings = _read_profile_plugin_settings()
-    prof_env = _read_profile_env()
     out: dict[str, Any] = dict(_DEFAULTS)
 
     for key, default in _DEFAULTS.items():
-        val = raw_settings.get(key)
+        val = None if key == "translator_api_key" else raw_settings.get(key)
         if val is None or (isinstance(val, str) and not val.strip()):
-            for env_key in _ENV_FALLBACKS.get(key, ()):
-                env_val = prof_env.get(env_key) or os.environ.get(env_key)
+            for env_key in _SECRET_ENV_NAMES.get(key, ()):
+                env_val = _get_secret(env_key)
                 if env_val is not None and str(env_val).strip():
                     val = env_val
                     break
@@ -194,7 +229,7 @@ def load_effective_settings() -> dict[str, Any]:
             out[key] = str(val) if val is not None else ""
 
     # Sync with plugin-data/en-ja-relay/*.md: use file when inline is empty or file was edited more recently
-    cfg_file = _PROFILE_DIR / "config.yaml"
+    cfg_file = _profile_dir() / "config.yaml"
     cfg_mtime = cfg_file.stat().st_mtime if cfg_file.is_file() else 0.0
     for key, fname in (("main_prompt", "main_prompt.md"), ("translator_prompt", "translator_prompt.md")):
         file_text, file_mtime = _read_data_prompt_file(fname)
@@ -205,7 +240,7 @@ def load_effective_settings() -> dict[str, Any]:
 
 
 def _read_soul_md() -> str:
-    soul_path = _PROFILE_DIR / "SOUL.md"
+    soul_path = _profile_dir() / "SOUL.md"
     if not soul_path.is_file():
         return ""
     try:
@@ -219,9 +254,15 @@ def _text_hash(text: str) -> str:
 
 
 def _open_db() -> sqlite3.Connection:
-    _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(_DB_PATH), timeout=5.0)
-    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        from plugins.plugin_storage import plugin_db
+
+        conn = plugin_db(_PLUGIN_ID, _DB_FILENAME)
+    except ImportError:
+        db_file = _db_path()
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_file), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS translations (
@@ -276,7 +317,7 @@ def _store_mapping(session_id: str, translated_text: str, en_text: str) -> None:
 
 def _lookup_english(session_id: str, translated_text: str) -> Optional[str]:
     tr_norm = translated_text.strip()
-    if not tr_norm or not _DB_PATH.is_file():
+    if not tr_norm or not _db_path().is_file():
         return None
     h = _text_hash(tr_norm)
     try:
@@ -326,6 +367,23 @@ def _restore_code_blocks(text: str, blocks: list[str]) -> tuple[str, bool]:
     return out, ok
 
 
+def _validate_endpoint_url(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in _ALLOWED_URL_SCHEMES or not parsed.netloc:
+        raise ValueError("en-ja-relay: translator_url must be a valid http:// or https:// URL")
+    return cleaned
+
+
+def _open_url(req: urllib.request.Request, timeout: float):
+    try:
+        from hermes_cli.urllib_security import open_credentialed_url
+
+        return open_credentialed_url(req, timeout=timeout)
+    except ImportError:
+        return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _build_translator_system_prompt(cfg: dict[str, Any]) -> str:
     lang = (cfg.get("target_language") or "Japanese").strip()
     if lang.lower() in ("japanese", "ja", "ja-jp", "日本語"):
@@ -359,14 +417,15 @@ def _build_translator_system_prompt(cfg: dict[str, Any]) -> str:
 
 
 def _call_translator(text: str, cfg: dict[str, Any]) -> str:
-    base_url = str(cfg.get("translator_url") or "").rstrip("/")
+    raw_url = str(cfg.get("translator_url") or "")
     model = str(cfg.get("translator_model") or "").strip()
     api_key = str(cfg.get("translator_api_key") or "").strip()
     timeout = float(cfg.get("translator_timeout") or 120.0)
     temperature = float(cfg.get("translator_temperature") or 0.2)
     max_tokens = int(cfg.get("translator_max_tokens") or 3072)
-    if not base_url or not model:
+    if not raw_url.strip() or not model:
         raise RuntimeError("en-ja-relay: translator_url or translator_model is not configured")
+    base_url = _validate_endpoint_url(raw_url)
 
     body = {
         "model": model,
@@ -386,16 +445,16 @@ def _call_translator(text: str, cfg: dict[str, Any]) -> str:
         data=json.dumps(body).encode("utf-8"),
         headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open_url(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     return (data["choices"][0]["message"].get("content") or "").strip()
 
 
 def _append_log(entry: dict) -> None:
     try:
-        log_path = _PROFILE_DIR / "logs" / "en-ja-relay.jsonl"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as f:
+        log_file = _log_path()
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        with log_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
@@ -406,7 +465,7 @@ def _rewrite_system_prompt(sys_content: str, cfg: dict[str, Any]) -> tuple[str, 
     updated = sys_content
     custom_main = (cfg.get("main_prompt") or "").strip()
     ignore_soul = bool(cfg.get("ignore_soul_md", True))
-    default_id = _hermes_default_identity()
+    default_id = _DEFAULT_AGENT_IDENTITY
 
     if ignore_soul:
         replacement = custom_main or default_id
@@ -475,7 +534,7 @@ def on_llm_request(**kwargs: Any) -> Optional[dict[str, Any]]:
                 if en and en != content:
                     msg["content"] = en
                     restored_count += 1
-                    restored_previews.append(en[:120])
+                    restored_previews.append(_redact_text(en[:120]))
             elif isinstance(content, list):
                 for part in content:
                     if (
@@ -488,7 +547,7 @@ def on_llm_request(**kwargs: Any) -> Optional[dict[str, Any]]:
                         if en and en != part["text"]:
                             part["text"] = en
                             restored_count += 1
-                            restored_previews.append(en[:120])
+                            restored_previews.append(_redact_text(en[:120]))
 
     if restored_count > 0:
         changed = True
@@ -547,7 +606,7 @@ def on_transform_llm_output(**kwargs: Any) -> Optional[str]:
             "code_blocks": len(blocks),
             "fallback": fallback,
             "custom_style": bool((cfg.get("translator_prompt") or "").strip()),
-            "src_preview": text[:240],
+            "src_preview": _redact_text(text[:240]),
         }
     )
     return restored or None

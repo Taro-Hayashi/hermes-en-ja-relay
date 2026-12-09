@@ -1,9 +1,9 @@
 {
   "name": "en-ja-relay",
   "label": "EN-JA Relay",
-  "description": "英語推論・翻訳リレーの接続先、2分割プロンプト、動作ログの管理",
+  "description": "Configure the translation endpoint, split prompts, English history cache, and relay logs",
   "icon": "Languages",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "tab": {
     "path": "/en-ja-relay",
     "position": "end"

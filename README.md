@@ -1,137 +1,79 @@
 # hermes-en-ja-relay
 
-Qwen4の日本語を修正するために作ったHermes Agent 向けのプラグインです。  
-メインモデルの思考・会話を英語に固定して、最終応答だけ翻訳用のモデル（Gemma 4など）で自然な日本語にします。
+A Hermes Agent plugin that keeps the main model's reasoning, tool calling, and assistant conversation history in English, then translates only the final response into Japanese (or another configured target language) using a separate OpenAI-compatible model endpoint.
 
-### 出力比較（Qwen4-35B-A3B）
+This is useful when a strong reasoning model (such as local Qwen models) degrades or mixes Chinese/English characters when asked to reply directly in Japanese, while a smaller model (such as Gemma 4) produces clean Japanese translations.
 
-左がプラグインなし、右が適用後の出力です。
+### Output Comparison (Qwen4-35B-A3B)
 
-![プラグイン有無の出力比較](img/before-after.png)
+Left: without plugin. Right: with `en-ja-relay` enabled.
 
-## Web / Desktop UI からの導入と設定
-AIにここのURLを渡してお願いするのが一番簡単です。
+![Output comparison before and after en-ja-relay](img/before-after.png)
 
-### 1. インストール
+## Features
 
-1. サイドバーの **Capabilities** → **Plugins** タブを開き、右上の **Install from Git** をクリックします。
+- **Final-reply-only translation**: Uses `transform_llm_output` with `hold_stream=True` so intermediate tool calls stay untouched and only the finished response is sent to the translation model.
+- **English assistant history replay**: Uses `llm_request` middleware to replace prior translated assistant messages with their saved English originals before sending follow-up turns to the main model, keeping user messages untouched.
+- **Code block preservation**: Masks fenced code blocks (```` ``` ````) with placeholders before translation and restores them verbatim afterward (falls back to full translation if any placeholder is dropped).
+- **Split prompts & `SOUL.md` separation**:
+  - **Main model prompt** (`main_prompt`): Behavior and execution rules in English. When `ignore_soul_md` is enabled (default), the active profile's `SOUL.md` is replaced in the outgoing prompt without modifying `SOUL.md` on disk.
+  - **Translator prompt** (`translator_prompt`): Optional tone, politeness, and persona instructions applied during translation.
+- **Live configuration reload**: Changes saved via Desktop/Dashboard UI, `hermes plugins config en-ja-relay`, or `plugin-data/en-ja-relay/*.md` apply on the next turn without restarting Hermes.
 
-![Plugins タブの Install from Git](img/install-step1.png)
+## Installation
 
-2. Repository 欄に `https://github.com/Taro-Hayashi/hermes-en-ja-relay.git` を入力し、**リポジトリを確認** をクリックしてインストールします。
-
-![Install plugin ダイアログ](img/install-step2.png)
-
-### 2. 有効化と設定
-
-1. サイドバーの **Capabilities** → **Plugins** で `en-ja` を検索し、**EN-JA Relay** のトグルを **On** にします。
-
-![Capabilities での EN-JA Relay トグル有効化](img/enable-ui.png)
-
-2. **Settings → Plugins → EN-JA Relay** を開くと設定画面になります。
-> [!NOTE]
-> Soul.mdの日本語用指示に引っ張られないように、Soul.mdは無視する設定になっています。
-> 設定画面で思考や判断に対する指示(メインモデル用)と、口調や性格に対する指示（翻訳モデル用）に分けて設定してください。
-
-![EN-JA Relay 専用設定画面](img/settings-ui.png)
-
-
-## CLI からの導入と設定
-
-### 1. インストールと有効化
+### CLI
 
 ```bash
 hermes plugins install Taro-Hayashi/hermes-en-ja-relay
 hermes plugins enable en-ja-relay
+hermes plugins config en-ja-relay
 ```
 
-特定プロファイルへ導入する場合（例: `my-profile`）:
+To install into a specific profile (for example `my-profile`):
 
 ```bash
 hermes -p my-profile plugins install Taro-Hayashi/hermes-en-ja-relay
 hermes -p my-profile plugins enable en-ja-relay
+hermes -p my-profile plugins config en-ja-relay
 ```
 
-### 2. 対話式メニューから設定する
+At minimum, configure `translator_url` (an OpenAI-compatible `/v1` base URL) and `translator_model` (model ID served by that endpoint). If the endpoint requires authentication, set `translator_api_key` (stored in the profile's `.env` as `EN_JA_RELAY_TRANSLATOR_API_KEY` via Hermes).
 
-```bash
-hermes plugins config en-ja-relay
-```
+### Desktop / Web UI
 
-最低限、`translator_url`（OpenAI 互換の `/v1` URL）と `translator_model`（モデル ID）を設定してください。API キーが必要なエンドポイントの場合は `translator_api_key` を設定します（プロファイルの `.env` に `EN_JA_RELAY_TRANSLATOR_API_KEY` として保存されます）。
+1. Open **Capabilities → Plugins** and install the plugin (or use **Install from Git** with `https://github.com/Taro-Hayashi/hermes-en-ja-relay.git`).
+2. Search for `en-ja-relay` in **Capabilities → Plugins** and turn it **On**.
+3. Open **Settings → Plugins → EN-JA Relay** to configure the translation endpoint, edit multi-line split prompts, run a translation test, and view recent logs.
 
-## 設定
+![EN-JA Relay settings page](img/settings-ui.png)
 
-### 設定項目一覧
+## Configuration
 
-| キー | 型 | デフォルト | 説明 |
+| Key | Type | Default | Description |
 |---|---|---|---|
-| `translator_url` | `str` | `""` | 翻訳モデルの OpenAI 互換 API URL（例: `http://127.0.0.1:8002/v1`） |
-| `translator_model` | `str` | `""` | 翻訳エンドポイント上のモデル ID（例: `gemma4-12b-qat-q4`） |
-| `translator_api_key` | `secret` | `""` | 任意の Bearer API キー（`.env` に保存） |
-| `translator_timeout` | `float` | `120.0` | 翻訳リクエストのタイムアウト秒 |
-| `translator_temperature` | `float` | `0.2` | 翻訳モデルの temperature |
-| `translator_max_tokens` | `int` | `3072` | 翻訳モデルの最大出力トークン数 |
-| `target_language` | `str` | `"Japanese"` | 出力言語 |
-| `ignore_soul_md` | `bool` | `true` | `SOUL.md` をメインモデルへ渡さず、`main_prompt`（空欄時は Hermes デフォルト）を使う |
-| `restore_english_history` | `bool` | `true` | 過去の `assistant` 履歴を英語原文へ復元してメインモデルへ送る |
-| `main_prompt` | `str` | `""` | メインモデル向け実行方針・行動指示（空欄時は Hermes デフォルト） |
-| `translator_prompt` | `str` | `""` | 翻訳モデル向け口調・性格・呼び方（空欄時は中立な標準翻訳） |
+| `translator_url` | `str` | `""` | OpenAI-compatible `/v1` API base URL (e.g. `http://127.0.0.1:8002/v1`) |
+| `translator_model` | `str` | `""` | Model ID on the translation endpoint (e.g. `gemma4-12b-qat-q4`) |
+| `translator_api_key` | `secret` | `""` | Optional Bearer API key (`EN_JA_RELAY_TRANSLATOR_API_KEY`, managed by Hermes) |
+| `translator_timeout` | `float` | `120.0` | HTTP request timeout in seconds |
+| `translator_temperature` | `float` | `0.2` | Sampling temperature for translation |
+| `translator_max_tokens` | `int` | `3072` | Maximum output tokens per translation call |
+| `target_language` | `str` | `"Japanese"` | Target output language |
+| `ignore_soul_md` | `bool` | `true` | Replace the profile's `SOUL.md` in outgoing main-model prompts with `main_prompt` (or default Hermes identity) |
+| `restore_english_history` | `bool` | `true` | Restore prior assistant turns to saved English originals before calling the main model |
+| `main_prompt` | `str` | `""` | Behavior and execution instructions for the main model (empty = default Hermes identity) |
+| `translator_prompt` | `str` | `""` | Tone and persona instructions for the translator (empty = neutral translation) |
 
-### `.md` ファイルでプロンプトを直接編集する
+### Editing Prompts via Markdown Files
 
-プラグインを有効化すると、プロファイルの `plugin-data/en-ja-relay/` に以下の空ファイルが自動作成されます（既存ファイルは上書きしません）。
+When enabled, the plugin creates empty override files (without overwriting existing files) under the active profile's plugin data directory:
 
-- `plugin-data/en-ja-relay/main_prompt.md`（メインモデル向け指示）
-- `plugin-data/en-ja-relay/translator_prompt.md`（翻訳モデル向け口調・性格指定）
+- `<HERMES_HOME>/plugin-data/en-ja-relay/main_prompt.md`
+- `<HERMES_HOME>/plugin-data/en-ja-relay/translator_prompt.md`
 
-設定画面・CLI・`.md` ファイルのいずれを編集しても、更新日時が新しい内容が自動で適用されます。
+Whichever was updated more recently between `config.yaml` and the `.md` file is applied automatically.
 
-### 動作確認・ログ・削除
-
-翻訳の所要時間、英語原文プレビュー、履歴復元の件数はプロファイル配下の `logs/en-ja-relay.jsonl` に記録されます。
-
-```bash
-tail -f ~/.hermes/logs/en-ja-relay.jsonl
-```
-
-プラグイン検証・更新・削除:
-
-```bash
-hermes plugins doctor en-ja-relay
-hermes plugins validate ~/.hermes/plugins/en-ja-relay
-hermes plugins update en-ja-relay
-hermes plugins remove en-ja-relay
-```
-
-※アンインストール後も稼働中の Hermes gateway に古いプラグインがメモリ上残る場合があるため、完全に停止するには `hermes gateway restart` を実行してください。
-
-## 主な機能
-
-- **最終応答のみの日本語変換**: `transform_llm_output`（`hold_stream=True`）を使い、ツール実行ループ完了後の最終応答だけを翻訳モデルへ渡します。中間のツール呼び出しには翻訳が入らないため遅延を抑えられます。
-- **過去応答の英語履歴復元**: `llm_request` ミドルウェアにより、次ターン以降のメインモデル送信時に過去の `assistant` 履歴だけを保存済みの英語原文へ自動復元します。ユーザー入力は日本語のまま渡すため表現やニュアンスを損なわず、2ターン目以降の言語ブレや KV キャッシュの悪化を防ぎます。
-- **コードブロック保護**: フェンスドコードブロック（```` ``` ````）を翻訳前にプレースホルダへ退避し、翻訳後に原文のまま復元します。
-- **2分割プロンプトと `SOUL.md` 自動除外**:
-  - メインモデル向け（実行方針・行動ルール）: 未設定時はプロファイルの `SOUL.md` を無視して Hermes 本体のデフォルト指示＋英語出力ルールを使用します。
-  - 翻訳モデル向け（口調・敬語・呼び方・性格）: 未設定時は中立で自然な標準日本語訳のみを行います。
-- **再起動不要の設定反映**: CLI（`hermes plugins config`）、Web/Desktop 設定画面、`plugin-data/en-ja-relay/*.md` のいずれから変更しても次のターンから即反映されます。
-
-## AI エージェント向けセットアップ手順
-
-ユーザーからこのリポジトリの URL を渡されて導入・設定を依頼された AI エージェント（Hermes 自身、Gemini、Claude Code、Codex 等）は、以下の手順に従ってください。
-
-### 1. インストールと有効化
-
-```bash
-hermes plugins install Taro-Hayashi/hermes-en-ja-relay
-hermes plugins enable en-ja-relay
-```
-
-特定プロファイルへ入れる場合は `hermes -p <profile> ...` を使用してください。
-
-### 2. 非対話環境での最小設定（`config.yaml` / `.env`）
-
-`hermes plugins config en-ja-relay` は対話式のため、非対話シェルから設定する場合は対象プロファイルの `config.yaml` へ以下を追記してください。
+### Non-Interactive Configuration Example
 
 ```yaml
 plugins:
@@ -147,23 +89,46 @@ plugins:
         restore_english_history: true
 ```
 
-- 翻訳エンドポイントに認証が必要な場合のみ、プロファイルの `.env` に `EN_JA_RELAY_TRANSLATOR_API_KEY=<key>` を設定します（`config.yaml` には書かないこと）。クラウド LLM 経由で作業している場合は、API キーはユーザー自身が `hermes plugins config en-ja-relay` または Web UI から入力するよう案内してください。
-- Web / Desktop UI で大きな複数行テキストエリアを使いたい場合は、サイドバーの `Capabilities → Plugins` で `en-ja-relay` の UI（Desktop）側トグルをオンにするようユーザーへ案内してください。
+## Diagnostics & Maintenance
 
-### 3. 既存の `SOUL.md` がある場合のプロンプト 2 分割ルール
+```bash
+hermes plugins doctor en-ja-relay
+hermes plugins validate ~/.hermes/plugins/en-ja-relay
+hermes plugins update en-ja-relay
+hermes plugins remove en-ja-relay
+```
 
-対象プロファイルにユーザー独自の `SOUL.md` がある場合は、次のように 2 分割して移行してください。
+Logs are written to `<HERMES_HOME>/logs/en-ja-relay.jsonl`.
 
-1. **既存の `SOUL.md` 本体は削除・上書きせずそのまま残す**（`ignore_soul_md: true` によりプラグイン有効中だけ無視され、無効化すれば元の運用へ戻せるため）。
-2. `SOUL.md` の内容を読み、次の 2 ファイルへ分類する：
-   - **`plugin-data/en-ja-relay/main_prompt.md`（英語で記述）**: 実行方針、行動ルール、ツール運用の注意点、判断基準、簡潔さなど、**思考と行動に影響する指示**。
-     - 「日本語で答える」といった出力言語指定はここへ含めない（プラグインが自動で英語固定ルールを付与するため）。
-   - **`plugin-data/en-ja-relay/translator_prompt.md`（日本語で記述）**: 口調、敬語／タメ口、一人称、ユーザーの呼び方、語尾、文体、キャラクター設定など、**表現とトーンに関わる指示**。
-     - 事実関係・技術情報・コードブロックを変えない前提で自然に適用されるよう簡潔にまとめる。
-3. 既存の `SOUL.md` が Hermes 標準のまま、または未作成の場合は、両ファイルとも空のままにする（メインは Hermes デフォルト＋英語固定、翻訳は中立な標準日本語訳が使われる）。
-4. **分割案を作成したら、ファイルへ書き込む前に必ずユーザーへ提示して確認を取る。**
-5. 反映後は `hermes plugins doctor en-ja-relay` でエラーがないことを確認する（設定ファイルと `.md` は毎ターン読み込まれるため、書き換え後のプラグイン再起動は不要）。
+## Behavior & Security Disclosures
 
-## ライセンス
+- **Network requests**: Sends each finished assistant reply (with fenced code blocks replaced by placeholders, or the full reply on placeholder-restore fallback) to the user-configured `http://` or `https://` `translator_url/chat/completions` endpoint using Hermes's `open_credentialed_url` helper. Manual tests from the settings UI send a short test sentence to the same endpoint. No telemetry, analytics, or external endpoints are contacted by default.
+- **Stream holding**: Registers `transform_llm_output` with `hold_stream=True`, which buffers streaming output until translation finishes so the user only sees the translated final reply.
+- **Prompt & `SOUL.md` reads**: When `ignore_soul_md` is `true`, reads `<HERMES_HOME>/SOUL.md` read-only to replace that section in the outgoing main-model system prompt. `SOUL.md` is never modified or deleted.
+- **Local storage**: Stores translated-text SHA-256 hashes and corresponding English replies in `<HERMES_HOME>/plugin-data/en-ja-relay/history_map.sqlite3` (capped at 5,000 rows, clearable from the UI), optional prompt files under `<HERMES_HOME>/plugin-data/en-ja-relay/`, and redacted activity logs in `<HERMES_HOME>/logs/en-ja-relay.jsonl`.
+- **Credentials**: The optional `translator_api_key` is stored via Hermes's credential flow (`EN_JA_RELAY_TRANSLATOR_API_KEY`) and read exclusively through `agent.secret_scope.get_secret()`.
 
-MIT License（[LICENSE](LICENSE)）
+---
+
+## 日本語ガイド（クイックリファレンス）
+
+メインモデルの思考・ツール実行・過去応答履歴を英語のまま維持し、最終応答のみを別の OpenAI 互換モデル（例: Gemma 4）で自然な日本語へ翻訳する Hermes Agent プラグインです。
+
+### 導入（CLI）
+
+```bash
+hermes plugins install Taro-Hayashi/hermes-en-ja-relay
+hermes plugins enable en-ja-relay
+hermes plugins config en-ja-relay
+```
+
+最低限 `translator_url`（OpenAI 互換の `/v1` URL）と `translator_model`（モデル ID）を設定してください。API キーが必要な場合のみ `translator_api_key` を設定します。
+
+### 既存の `SOUL.md` がある場合の移行目安
+
+- 既存の `SOUL.md` 本体は削除・上書きせず残したままで構いません（`ignore_soul_md: true` でプラグイン有効中のみ無視されます）。
+- 思考・行動方針は `main_prompt`（または `plugin-data/en-ja-relay/main_prompt.md`、英語推奨）へ、口調・敬語・呼び方は `translator_prompt`（または `plugin-data/en-ja-relay/translator_prompt.md`、日本語）へ分けて設定します。
+
+## License
+
+MIT License ([LICENSE](LICENSE))

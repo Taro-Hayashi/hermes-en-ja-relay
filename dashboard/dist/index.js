@@ -53,14 +53,14 @@
             setApiKeyConfigured(Boolean(s.api_key_configured));
             setHistoryRows(Number(s.history_map_rows || 0));
           } else if (s && s.error) {
-            setNotice({ err: true, text: "設定の読み込みに失敗しました: " + s.error });
+            setNotice({ err: true, text: "Failed to load settings: " + s.error });
           }
           if (l && l.ok) {
             setLogs(l.logs || []);
           }
         })
         .catch(function (err) {
-          setNotice({ err: true, text: "API 通信エラー: " + String(err) });
+          setNotice({ err: true, text: "API request failed: " + String(err) });
         })
         .finally(function () {
           setLoading(false);
@@ -95,13 +95,13 @@
             setApiKeyConfigured(Boolean(res.api_key_configured));
             setHistoryRows(Number(res.history_map_rows || 0));
             setNewApiKey("");
-            setNotice({ err: false, text: "設定を保存しました。次のターンから再起動なしで反映されます。" });
+            setNotice({ err: false, text: "Settings saved. Changes take effect on the next turn without restarting." });
           } else {
-            setNotice({ err: true, text: "保存に失敗しました: " + (res && res.error ? res.error : "不明なエラー") });
+            setNotice({ err: true, text: "Failed to save settings: " + (res && res.error ? res.error : "Unknown error") });
           }
         })
         .catch(function (err) {
-          setNotice({ err: true, text: "保存エラー: " + String(err) });
+          setNotice({ err: true, text: "Save error: " + String(err) });
         })
         .finally(function () {
           setSaving(false);
@@ -126,14 +126,14 @@
           if (res && res.ok) {
             setTestResult({
               err: false,
-              text: "翻訳成功 (" + res.latency_s + "秒)\n原文: " + res.sample + "\n出力: " + res.translated,
+              text: "Translation succeeded (" + res.latency_s + "s)\nSource: " + res.sample + "\nOutput: " + res.translated,
             });
           } else {
-            setTestResult({ err: true, text: "翻訳テスト失敗: " + (res && res.error ? res.error : "不明なエラー") });
+            setTestResult({ err: true, text: "Translation test failed: " + (res && res.error ? res.error : "Unknown error") });
           }
         })
         .catch(function (err) {
-          setTestResult({ err: true, text: "翻訳テストエラー: " + String(err) });
+          setTestResult({ err: true, text: "Translation test error: " + String(err) });
         })
         .finally(function () {
           setTesting(false);
@@ -145,16 +145,16 @@
         .then(function (res) {
           if (res && res.ok) {
             setHistoryRows(0);
-            setNotice({ err: false, text: "英語履歴キャッシュを削除しました。" });
+            setNotice({ err: false, text: "Cleared the English history cache." });
           }
         })
         .catch(function (err) {
-          setNotice({ err: true, text: "キャッシュ削除エラー: " + String(err) });
+          setNotice({ err: true, text: "Failed to clear cache: " + String(err) });
         });
     }
 
     if (loading) {
-      return h("div", { className: "ejr-root" }, h("p", null, "設定を読み込んでいます..."));
+      return h("div", { className: "ejr-root" }, h("p", null, "Loading settings..."));
     }
 
     return h(
@@ -166,21 +166,21 @@
         h(
           "div",
           null,
-          h("h2", { className: "ejr-title" }, "EN-JA Relay 設定"),
+          h("h2", { className: "ejr-title" }, "EN-JA Relay Settings"),
           h(
             "p",
             { className: "ejr-sub" },
-            "メインモデルの英語推論・英語履歴復元と、翻訳モデルによる最終応答の変換を設定します。"
+            "Configure English reasoning, English assistant history replay, and post-processing translation."
           )
         ),
         h(
           "div",
           { className: "ejr-actions" },
-          h("button", { className: "ejr-btn", onClick: loadAll, disabled: saving || testing }, "再読み込み"),
+          h("button", { className: "ejr-btn", onClick: loadAll, disabled: saving || testing }, "Reload"),
           h(
             "button",
             { className: "ejr-btn ejr-btn-primary", onClick: onSave, disabled: saving },
-            saving ? "保存中..." : "設定を保存"
+            saving ? "Saving..." : "Save Settings"
           )
         )
       ),
@@ -189,14 +189,14 @@
       h(
         "section",
         { className: "ejr-card" },
-        h("h3", null, "翻訳モデル接続設定"),
+        h("h3", null, "Translator Endpoint"),
         h(
           "div",
           { className: "ejr-grid" },
           h(
             "div",
             { className: "ejr-field" },
-            h("label", null, "翻訳エンドポイント URL (OpenAI 互換 /v1)"),
+            h("label", null, "Endpoint URL (OpenAI-compatible /v1)"),
             h("input", {
               className: "ejr-input",
               type: "text",
@@ -208,7 +208,7 @@
           h(
             "div",
             { className: "ejr-field" },
-            h("label", null, "翻訳モデル名"),
+            h("label", null, "Translator Model"),
             h("input", {
               className: "ejr-input",
               type: "text",
@@ -220,19 +220,19 @@
           h(
             "div",
             { className: "ejr-field" },
-            h("label", null, "API キー (.env に保存)"),
+            h("label", null, "API Key (stored via Hermes .env)"),
             h("input", {
               className: "ejr-input",
               type: "password",
               value: newApiKey,
-              placeholder: apiKeyConfigured ? "設定済み（変更時のみ入力）" : "未設定（不要なら空欄）",
+              placeholder: apiKeyConfigured ? "Configured (enter to replace)" : "Optional (leave empty if not required)",
               onChange: function (e) { setNewApiKey(e.target.value); },
             })
           ),
           h(
             "div",
             { className: "ejr-field" },
-            h("label", null, "出力言語"),
+            h("label", null, "Target Language"),
             h("input", {
               className: "ejr-input",
               type: "text",
@@ -243,7 +243,7 @@
           h(
             "div",
             { className: "ejr-field" },
-            h("label", null, "タイムアウト（秒）"),
+            h("label", null, "Timeout (seconds)"),
             h("input", {
               className: "ejr-input",
               type: "number",
@@ -268,7 +268,7 @@
           h(
             "div",
             { className: "ejr-field" },
-            h("label", null, "最大出力トークン数"),
+            h("label", null, "Max Output Tokens"),
             h("input", {
               className: "ejr-input",
               type: "number",
@@ -283,7 +283,7 @@
           h(
             "button",
             { className: "ejr-btn", onClick: onTest, disabled: testing },
-            testing ? "テスト中..." : "翻訳テストを実行"
+            testing ? "Testing..." : "Test Translation"
           )
         ),
         testResult &&
@@ -292,7 +292,7 @@
       h(
         "section",
         { className: "ejr-card" },
-        h("h3", null, "2分割プロンプトと履歴制御"),
+        h("h3", null, "Split Prompts & History"),
         h(
           "label",
           { className: "ejr-check" },
@@ -301,7 +301,7 @@
             checked: Boolean(settings.ignore_soul_md),
             onChange: function (e) { setField("ignore_soul_md", e.target.checked); },
           }),
-          "プロファイルの SOUL.md を無視し、下のメインモデル指示（空欄時は Hermes デフォルト）を使う"
+          "Ignore profile SOUL.md for the main model and use Main Model Instructions below (or default Hermes identity when empty)"
         ),
         h(
           "label",
@@ -311,51 +311,51 @@
             checked: Boolean(settings.restore_english_history),
             onChange: function (e) { setField("restore_english_history", e.target.checked); },
           }),
-          "過去の assistant 履歴を英語原文へ自動復元してメインモデルへ送る（保存件数: " + historyRows + "件）"
+          "Restore prior assistant turns to saved English originals before sending to the main model (" + historyRows + " cached)"
         ),
         h(
           "div",
           { className: "ejr-field" },
-          h("label", null, "メインモデル向け指示（実行方針・行動ルール / 英語推奨・空欄時は Hermes デフォルト）"),
+          h("label", null, "Main Model Instructions (Behavior & Execution / English recommended)"),
           h("textarea", {
             className: "ejr-textarea",
             value: settings.main_prompt || "",
-            placeholder: "空欄時は Hermes 本体のデフォルト指示（DEFAULT_AGENT_IDENTITY）に英語出力ルールのみ付与します。",
+            placeholder: "Leave empty to use default Hermes instructions plus the English-only output rule.",
             onChange: function (e) { setField("main_prompt", e.target.value); },
           })
         ),
         h(
           "div",
           { className: "ejr-field" },
-          h("label", null, "翻訳モデル向け指示（口調・呼び方・性格 / 空欄時は中立な標準翻訳）"),
+          h("label", null, "Translator Instructions (Tone, Politeness & Persona)"),
           h("textarea", {
             className: "ejr-textarea",
             value: settings.translator_prompt || "",
-            placeholder: "例: 丁寧な敬語で回答し、ユーザーのことは「〇〇」と呼んでください。（空欄時は中立な標準翻訳）",
+            placeholder: "Example: Use polite Japanese (desu/masu) and concise phrasing.",
             onChange: function (e) { setField("translator_prompt", e.target.value); },
           })
         ),
         h(
           "div",
           { className: "ejr-actions" },
-          h("button", { className: "ejr-btn", onClick: onClearHistory }, "英語履歴キャッシュをクリア")
+          h("button", { className: "ejr-btn", onClick: onClearHistory }, "Clear English History Cache")
         )
       ),
       h(
         "section",
         { className: "ejr-card" },
-        h("h3", null, "直近の動作ログ（最新20件）"),
+        h("h3", null, "Recent Activity Logs (Latest 20)"),
         h(
           "div",
           { className: "ejr-log-list" },
           logs.length === 0
-            ? h("div", { className: "ejr-sub" }, "まだログはありません。")
+            ? h("div", { className: "ejr-sub" }, "No log entries yet.")
             : logs.map(function (item, idx) {
                 const summary =
                   item.action === "translated"
                     ? "translated | " +
                       item.latency_s +
-                      "s | style=" +
+                      "s | custom_style=" +
                       Boolean(item.custom_style) +
                       " | fallback=" +
                       Boolean(item.fallback)

@@ -1,26 +1,24 @@
-"""Hermes Dashboard API routes for en-ja-relay (mounted at /api/plugins/en-ja-relay/)."""
+"""Hermes Dashboard & Desktop backend API routes for en-ja-relay (/api/plugins/en-ja-relay/)."""
 
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
-import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, Body
 
 router = APIRouter()
 
 _PLUGIN_ID = "en-ja-relay"
-_PLUGIN_DIR = Path(__file__).resolve().parents[1]
-_PROFILE_DIR = Path(__file__).resolve().parents[3]
-_DATA_DIR = _PROFILE_DIR / "plugin-data" / _PLUGIN_ID
-_DB_PATH = _DATA_DIR / "history_map.sqlite3"
-_LOG_PATH = _PROFILE_DIR / "logs" / "en-ja-relay.jsonl"
+_DB_FILENAME = "history_map.sqlite3"
+_PRIMARY_API_KEY_ENV = "EN_JA_RELAY_TRANSLATOR_API_KEY"
+_LEGACY_API_KEY_ENV = "EN_JA_TRANSLATOR_API_KEY"
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 
 _DEFAULTS: dict[str, Any] = {
     "translator_url": "",
@@ -36,88 +34,128 @@ _DEFAULTS: dict[str, Any] = {
 }
 
 
-def _yaml_mod():
+def _profile_dir() -> Path:
     try:
-        import hermes_yaml as mod
-        return mod
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home())
     except ImportError:
-        import yaml as mod  # type: ignore[no-redef]
-        return mod
+        return Path(__file__).resolve().parents[3]
 
 
-def _read_env() -> dict[str, str]:
-    env: dict[str, str] = {}
-    env_file = _PROFILE_DIR / ".env"
-    if env_file.is_file():
-        for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
-    return env
-
-
-def _write_env_key(key: str, value: str) -> None:
-    env_file = _PROFILE_DIR / ".env"
-    lines: list[str] = []
-    found = False
-    if env_file.is_file():
-        for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = raw.strip()
-            if stripped and not stripped.startswith("#") and "=" in stripped:
-                k = stripped.split("=", 1)[0].strip()
-                if k == key:
-                    if value:
-                        lines.append(f"{key}={value}")
-                    found = True
-                    continue
-            lines.append(raw)
-    if not found and value:
-        lines.append(f"{key}={value}")
-    tmp_fd, tmp_path = tempfile.mkstemp(dir=str(_PROFILE_DIR), prefix=".env.tmp.")
-    try:
-        os.chmod(tmp_path, 0o600)
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines).rstrip("\n") + "\n")
-        os.replace(tmp_path, str(env_file))
-    except Exception:
+def _data_dir(*, create: bool = False) -> Path:
+    if create:
         try:
-            os.unlink(tmp_path)
-        except OSError:
+            from plugins.plugin_storage import plugin_data_dir
+
+            return plugin_data_dir(_PLUGIN_ID)
+        except ImportError:
             pass
-        raise
+        d = _profile_dir() / "plugin-data" / _PLUGIN_ID
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    return _profile_dir() / "plugin-data" / _PLUGIN_ID
+
+
+def _db_path() -> Path:
+    return _data_dir(create=False) / _DB_FILENAME
+
+
+def _log_path() -> Path:
+    return _profile_dir() / "logs" / f"{_PLUGIN_ID}.jsonl"
+
+
+def _get_secret(name: str) -> Optional[str]:
+    try:
+        from agent.secret_scope import get_secret
+
+        return get_secret(name)
+    except Exception:
+        return None
+
+
+def _resolve_api_key() -> str:
+    return (
+        (_get_secret(_PRIMARY_API_KEY_ENV) or "").strip()
+        or (_get_secret(_LEGACY_API_KEY_ENV) or "").strip()
+    )
 
 
 def _read_config() -> dict[str, Any]:
-    cfg_file = _PROFILE_DIR / "config.yaml"
-    if not cfg_file.is_file():
-        return {}
-    ymod = _yaml_mod()
-    data = ymod.safe_load(cfg_file.read_text(encoding="utf-8", errors="replace")) or {}
-    return data if isinstance(data, dict) else {}
-
-
-def _write_config(data: dict[str, Any]) -> None:
-    cfg_file = _PROFILE_DIR / "config.yaml"
-    ymod = _yaml_mod()
-    dumped = ymod.safe_dump(data, allow_unicode=True, sort_keys=False)
-    tmp_fd, tmp_path = tempfile.mkstemp(dir=str(_PROFILE_DIR), prefix=".config.yaml.tmp.")
     try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            f.write(dumped)
-        os.replace(tmp_path, str(cfg_file))
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+        from hermes_cli.config import load_config_readonly
+
+        data = load_config_readonly()
+        return dict(data) if isinstance(data, dict) else {}
+    except ImportError:
+        cfg_file = _profile_dir() / "config.yaml"
+        if not cfg_file.is_file():
+            return {}
+        from hermes_yaml import safe_load
+
+        data = safe_load(cfg_file.read_text(encoding="utf-8", errors="replace")) or {}
+        return data if isinstance(data, dict) else {}
+
+
+def _save_plugin_settings(settings: dict[str, Any]) -> None:
+    from hermes_cli.config import save_config
+
+    partial = {
+        "plugins": {
+            "entries": {
+                _PLUGIN_ID: {
+                    "settings": settings,
+                }
+            }
+        }
+    }
+    preserve = {("plugins", "entries", _PLUGIN_ID, "settings", k) for k in settings}
+    save_config(partial, preserve_keys=preserve, merge_existing=True)
+
+
+def _save_api_key(value: str) -> None:
+    from hermes_cli.config import require_env_writable, save_env_value
+
+    require_env_writable(_PRIMARY_API_KEY_ENV, "set")
+    save_env_value(_PRIMARY_API_KEY_ENV, value)
+
+
+def _clear_api_key() -> None:
+    from hermes_cli.config import remove_env_value, require_env_writable
+
+    for env_name in (_PRIMARY_API_KEY_ENV, _LEGACY_API_KEY_ENV):
+        require_env_writable(env_name, "remove")
+        remove_env_value(env_name)
+
+
+def _validate_endpoint_url(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in _ALLOWED_URL_SCHEMES or not parsed.netloc:
+        raise ValueError("translator_url must be a valid http:// or https:// URL.")
+    return cleaned
+
+
+def _open_url(req: urllib.request.Request, timeout: float):
+    try:
+        from hermes_cli.urllib_security import open_credentialed_url
+
+        return open_credentialed_url(req, timeout=timeout)
+    except ImportError:
+        return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _open_db() -> sqlite3.Connection:
+    try:
+        from plugins.plugin_storage import plugin_db
+
+        return plugin_db(_PLUGIN_ID, _DB_FILENAME)
+    except ImportError:
+        return sqlite3.connect(str(_db_path()), timeout=5.0)
 
 
 def _current_settings() -> dict[str, Any]:
     cfg = _read_config()
-    env = _read_env()
     entries = ((cfg.get("plugins") or {}).get("entries") or {})
     entry = entries.get(_PLUGIN_ID) if isinstance(entries, dict) else {}
     raw = entry.get("settings") if isinstance(entry, dict) else {}
@@ -129,13 +167,17 @@ def _current_settings() -> dict[str, Any]:
         val = raw.get(k)
         if val is None or (isinstance(val, str) and not val.strip()):
             if k == "translator_url":
-                val = env.get("EN_JA_TRANSLATOR_URL") or default
+                val = _get_secret("EN_JA_TRANSLATOR_URL") or default
             elif k == "translator_model":
-                val = env.get("EN_JA_TRANSLATOR_MODEL") or default
+                val = _get_secret("EN_JA_TRANSLATOR_MODEL") or default
             else:
                 val = default
         if isinstance(default, bool):
-            out[k] = bool(val) if isinstance(val, bool) else str(val).strip().lower() in ("1", "true", "yes", "on")
+            out[k] = (
+                bool(val)
+                if isinstance(val, bool)
+                else str(val).strip().lower() in ("1", "true", "yes", "on")
+            )
         elif isinstance(default, int):
             try:
                 out[k] = int(val)
@@ -149,10 +191,12 @@ def _current_settings() -> dict[str, Any]:
         else:
             out[k] = str(val) if val is not None else ""
 
-    cfg_file = _PROFILE_DIR / "config.yaml"
+    prof = _profile_dir()
+    cfg_file = prof / "config.yaml"
     cfg_mtime = cfg_file.stat().st_mtime if cfg_file.is_file() else 0.0
+    data_dir = _data_dir(create=False)
     for pkey, fname in (("main_prompt", "main_prompt.md"), ("translator_prompt", "translator_prompt.md")):
-        fp = _DATA_DIR / fname
+        fp = data_dir / fname
         if fp.is_file():
             try:
                 ftxt = fp.read_text(encoding="utf-8", errors="replace").strip()
@@ -161,11 +205,11 @@ def _current_settings() -> dict[str, Any]:
             except Exception:
                 pass
 
-    api_key = env.get("EN_JA_RELAY_TRANSLATOR_API_KEY") or env.get("EN_JA_TRANSLATOR_API_KEY") or ""
+    api_key = _resolve_api_key()
     rows = 0
-    if _DB_PATH.is_file():
+    if _db_path().is_file():
         try:
-            conn = sqlite3.connect(str(_DB_PATH), timeout=2.0)
+            conn = _open_db()
             try:
                 rows = int(conn.execute("SELECT COUNT(*) FROM translations").fetchone()[0])
             finally:
@@ -175,9 +219,9 @@ def _current_settings() -> dict[str, Any]:
 
     return {
         "settings": out,
-        "api_key_configured": bool(api_key.strip()),
+        "api_key_configured": bool(api_key),
         "history_map_rows": rows,
-        "profile_dir": str(_PROFILE_DIR),
+        "profile_dir": str(prof),
     }
 
 
@@ -192,51 +236,34 @@ async def get_settings():
 @router.post("/settings")
 async def save_settings(payload: dict[str, Any] = Body(...)):
     try:
-        cfg = _read_config()
-        plugins = cfg.setdefault("plugins", {})
-        if not isinstance(plugins, dict):
-            plugins = {}
-            cfg["plugins"] = plugins
-        entries = plugins.setdefault("entries", {})
-        if not isinstance(entries, dict):
-            entries = {}
-            plugins["entries"] = entries
-        entry = entries.setdefault(_PLUGIN_ID, {})
-        if not isinstance(entry, dict):
-            entry = {}
-            entries[_PLUGIN_ID] = entry
-        settings = entry.setdefault("settings", {})
-        if not isinstance(settings, dict):
-            settings = {}
-            entry["settings"] = settings
-
+        cur = _current_settings()["settings"]
         incoming = payload.get("settings") if isinstance(payload.get("settings"), dict) else payload
+        updated = dict(cur)
         for k, default in _DEFAULTS.items():
             if k not in incoming:
                 continue
             val = incoming[k]
             if isinstance(default, bool):
-                settings[k] = bool(val)
+                updated[k] = bool(val)
             elif isinstance(default, int):
-                settings[k] = max(64, int(val))
+                updated[k] = max(64, int(val))
             elif isinstance(default, float):
-                settings[k] = max(0.0, float(val))
+                updated[k] = max(0.0, float(val))
             else:
-                settings[k] = str(val) if val is not None else ""
+                updated[k] = str(val) if val is not None else ""
 
-        _write_config(cfg)
-        _DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _save_plugin_settings(updated)
+        data_dir = _data_dir(create=True)
         for pkey, fname in (("main_prompt", "main_prompt.md"), ("translator_prompt", "translator_prompt.md")):
             if pkey in incoming:
-                fp = _DATA_DIR / fname
-                fp.write_text(str(settings.get(pkey) or ""), encoding="utf-8")
+                fp = data_dir / fname
+                fp.write_text(str(updated.get(pkey) or ""), encoding="utf-8")
 
         new_key = payload.get("translator_api_key")
         if isinstance(new_key, str) and new_key.strip():
-            _write_env_key("EN_JA_RELAY_TRANSLATOR_API_KEY", new_key.strip())
+            _save_api_key(new_key.strip())
         elif payload.get("clear_api_key") is True:
-            _write_env_key("EN_JA_RELAY_TRANSLATOR_API_KEY", "")
-            _write_env_key("EN_JA_TRANSLATOR_API_KEY", "")
+            _clear_api_key()
 
         return {"ok": True, **_current_settings()}
     except Exception as exc:
@@ -247,8 +274,7 @@ async def save_settings(payload: dict[str, Any] = Body(...)):
 async def test_translator(payload: dict[str, Any] = Body(default={})):
     try:
         cur = _current_settings()["settings"]
-        env = _read_env()
-        url = str(payload.get("translator_url") or cur["translator_url"]).rstrip("/")
+        raw_url = str(payload.get("translator_url") or cur["translator_url"]).strip()
         model = str(payload.get("translator_model") or cur["translator_model"]).strip()
         target_lang = str(payload.get("target_language") or cur["target_language"] or "Japanese").strip()
         style = str(
@@ -260,14 +286,10 @@ async def test_translator(payload: dict[str, Any] = Body(default={})):
             payload.get("sample_text")
             or "The configuration check succeeded. All systems are running normally."
         ).strip()
-        api_key = (
-            str(payload.get("translator_api_key") or "").strip()
-            or env.get("EN_JA_RELAY_TRANSLATOR_API_KEY")
-            or env.get("EN_JA_TRANSLATOR_API_KEY")
-            or ""
-        )
-        if not url or not model:
-            return {"ok": False, "error": "翻訳エンドポイント URL とモデル名を設定してください。"}
+        api_key = str(payload.get("translator_api_key") or "").strip() or _resolve_api_key()
+        if not raw_url or not model:
+            return {"ok": False, "error": "Please set both translator_url and translator_model."}
+        url = _validate_endpoint_url(raw_url)
 
         if target_lang.lower() in ("japanese", "ja", "ja-jp", "日本語"):
             sys_prompt = "入力の英語を自然で正確な日本語へ翻訳し、翻訳本文のみを出力してください。"
@@ -297,7 +319,7 @@ async def test_translator(payload: dict[str, Any] = Body(default={})):
             data=json.dumps(body).encode("utf-8"),
             headers=headers,
         )
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
+        with _open_url(req, timeout=30.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         dt = round(time.perf_counter() - t0, 3)
         translated = (data["choices"][0]["message"].get("content") or "").strip()
@@ -310,9 +332,10 @@ async def test_translator(payload: dict[str, Any] = Body(default={})):
 async def get_logs(limit: int = 20):
     limit = max(1, min(int(limit), 100))
     items: list[dict[str, Any]] = []
-    if _LOG_PATH.is_file():
+    log_file = _log_path()
+    if log_file.is_file():
         try:
-            lines = _LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
             for raw in reversed(lines[-limit:]):
                 try:
                     items.append(json.loads(raw))
@@ -326,8 +349,8 @@ async def get_logs(limit: int = 20):
 @router.post("/clear-history-map")
 async def clear_history_map():
     try:
-        if _DB_PATH.is_file():
-            conn = sqlite3.connect(str(_DB_PATH), timeout=5.0)
+        if _db_path().is_file():
+            conn = _open_db()
             try:
                 conn.execute("DELETE FROM translations")
                 conn.commit()

@@ -5,7 +5,7 @@ const h = React.createElement
 function formatTs(ts) {
   if (!ts) return '-'
   try {
-    return new Date(ts * 1000).toLocaleString('ja-JP')
+    return new Date(ts * 1000).toLocaleString()
   } catch (_) {
     return String(ts)
   }
@@ -197,7 +197,7 @@ function EnJaRelaySettings({ ctx }) {
           setApiKeyConfigured(Boolean(s.api_key_configured))
           setHistoryRows(Number(s.history_map_rows || 0))
         } else {
-          setNotice({ err: true, text: '設定の読み込みに失敗しました: ' + (s?.error || '不明なエラー') })
+          setNotice({ err: true, text: 'Failed to load settings: ' + (s?.error || 'Unknown error') })
         }
         if (l && l.ok) {
           setLogs(l.logs || [])
@@ -207,8 +207,8 @@ function EnJaRelaySettings({ ctx }) {
         setNotice({
           err: true,
           text:
-            'このプロファイルでは en-ja-relay のバックエンド API に接続できませんでした。\n' +
-            'プロファイルを en-ja-relay を有効化したプロファイルへ切り替えて再読み込みしてください。\n詳細: ' +
+            'Could not reach the en-ja-relay backend API in the active profile.\n' +
+            'Switch to a profile where en-ja-relay is enabled and reload.\nDetails: ' +
             String(err?.message || err),
         })
       })
@@ -238,12 +238,12 @@ function EnJaRelaySettings({ ctx }) {
           setApiKeyConfigured(Boolean(res.api_key_configured))
           setHistoryRows(Number(res.history_map_rows || 0))
           setNewApiKey('')
-          setNotice({ err: false, text: '設定を保存しました。次のターンから再起動なしで反映されます。' })
+          setNotice({ err: false, text: 'Settings saved. Changes take effect on the next turn without restarting.' })
         } else {
-          setNotice({ err: true, text: '保存に失敗しました: ' + (res?.error || '不明なエラー') })
+          setNotice({ err: true, text: 'Failed to save settings: ' + (res?.error || 'Unknown error') })
         }
       })
-      .catch(err => setNotice({ err: true, text: '保存エラー: ' + String(err?.message || err) }))
+      .catch(err => setNotice({ err: true, text: 'Save error: ' + String(err?.message || err) }))
       .finally(() => setSaving(false))
   }
 
@@ -265,13 +265,13 @@ function EnJaRelaySettings({ ctx }) {
         if (res && res.ok) {
           setTestResult({
             err: false,
-            text: `翻訳成功 (${res.latency_s}秒)\n原文: ${res.sample}\n出力: ${res.translated}`,
+            text: `Translation succeeded (${res.latency_s}s)\nSource: ${res.sample}\nOutput: ${res.translated}`,
           })
         } else {
-          setTestResult({ err: true, text: '翻訳テスト失敗: ' + (res?.error || '不明なエラー') })
+          setTestResult({ err: true, text: 'Translation test failed: ' + (res?.error || 'Unknown error') })
         }
       })
-      .catch(err => setTestResult({ err: true, text: '翻訳テストエラー: ' + String(err?.message || err) }))
+      .catch(err => setTestResult({ err: true, text: 'Translation test error: ' + String(err?.message || err) }))
       .finally(() => setTesting(false))
   }
 
@@ -281,14 +281,14 @@ function EnJaRelaySettings({ ctx }) {
       .then(res => {
         if (res && res.ok) {
           setHistoryRows(0)
-          setNotice({ err: false, text: '英語履歴キャッシュを削除しました。' })
+          setNotice({ err: false, text: 'Cleared the English history cache.' })
         }
       })
-      .catch(err => setNotice({ err: true, text: '削除エラー: ' + String(err?.message || err) }))
+      .catch(err => setNotice({ err: true, text: 'Failed to clear cache: ' + String(err?.message || err) }))
   }
 
   if (loading) {
-    return h('div', { style: STYLES.root }, h('p', { style: STYLES.sub }, '設定を読み込んでいます...'))
+    return h('div', { style: STYLES.root }, h('p', { style: STYLES.sub }, 'Loading settings...'))
   }
 
   return h(
@@ -300,21 +300,21 @@ function EnJaRelaySettings({ ctx }) {
       h(
         'div',
         null,
-        h('h2', { style: STYLES.title }, 'EN-JA Relay 設定'),
+        h('h2', { style: STYLES.title }, 'EN-JA Relay Settings'),
         h(
           'p',
           { style: STYLES.sub },
-          'メインモデルの英語推論・英語履歴復元と、翻訳モデルによる日本語化を設定します。'
+          'Configure English reasoning, English assistant history replay, and post-processing translation.'
         )
       ),
       h(
         'div',
         { style: STYLES.actions },
-        h('button', { style: STYLES.btn, onClick: loadAll, disabled: saving || testing }, '再読み込み'),
+        h('button', { style: STYLES.btn, onClick: loadAll, disabled: saving || testing }, 'Reload'),
         h(
           'button',
           { style: STYLES.btnPrimary, onClick: onSave, disabled: saving },
-          saving ? '保存中...' : '設定を保存'
+          saving ? 'Saving...' : 'Save Settings'
         )
       )
     ),
@@ -322,7 +322,7 @@ function EnJaRelaySettings({ ctx }) {
     h(
       'section',
       { style: STYLES.card },
-      h('h3', { style: STYLES.cardTitle }, '2分割プロンプト'),
+      h('h3', { style: STYLES.cardTitle }, 'Split Prompts & History'),
       h(
         'label',
         { style: STYLES.check },
@@ -334,7 +334,7 @@ function EnJaRelaySettings({ ctx }) {
         h(
           'span',
           null,
-          'プロファイルの SOUL.md を無視し、下のメインモデル向け指示（空欄時は Hermes デフォルト）を使う'
+          'Ignore profile SOUL.md for the main model and use Main Model Instructions below (or default Hermes identity when empty)'
         )
       ),
       h(
@@ -348,40 +348,40 @@ function EnJaRelaySettings({ ctx }) {
         h(
           'span',
           null,
-          `過去の assistant 履歴を保存済みの英語原文へ戻してメインモデルへ送る（保存件数: ${historyRows}件）`
+          `Restore prior assistant turns to saved English originals before sending to the main model (${historyRows} cached)`
         )
       ),
       h(
         'div',
         { style: STYLES.field },
-        h('label', { style: STYLES.label }, 'メインモデル向け指示（実行方針・行動ルール）'),
+        h('label', { style: STYLES.label }, 'Main Model Instructions (Behavior & Execution)'),
         h(
           'p',
           { style: STYLES.hint },
-          '推論・ツール実行を担当するメインモデルへ渡す指示を直接記入します（英語推奨）。空欄時は Hermes 本体のデフォルト指示＋英語出力ルールを使います。'
+          'Instructions sent to the main reasoning model (English recommended). Leave empty to use the default Hermes identity plus the English-only output rule.'
         ),
         h('textarea', {
           style: STYLES.textarea,
           rows: 7,
           value: settings.main_prompt || '',
-          placeholder: '空欄時は Hermes デフォルトの動作指示を使用します。',
+          placeholder: 'Leave empty to use default Hermes instructions.',
           onChange: e => setField('main_prompt', e.target.value),
         })
       ),
       h(
         'div',
         { style: STYLES.field },
-        h('label', { style: STYLES.label }, '翻訳モデル向け指示（口調・性格・呼び方）'),
+        h('label', { style: STYLES.label }, 'Translator Instructions (Tone, Politeness & Persona)'),
         h(
           'p',
           { style: STYLES.hint },
-          'ユーザーへ返す日本語の口調・敬語・呼び方・文体を直接記入します。空欄時は中立で自然な標準日本語訳になります。'
+          'Optional tone, politeness, and persona instructions applied during translation. Leave empty for a neutral translation.'
         ),
         h('textarea', {
           style: STYLES.textarea,
           rows: 7,
           value: settings.translator_prompt || '',
-          placeholder: '例: 丁寧な敬語で回答し、ユーザーのことは「〇〇」と呼んでください。（空欄時は中立な標準日本語訳）',
+          placeholder: 'Example: Use polite Japanese (desu/masu) and concise phrasing.',
           onChange: e => setField('translator_prompt', e.target.value),
         })
       ),
@@ -391,23 +391,23 @@ function EnJaRelaySettings({ ctx }) {
         h(
           'button',
           { style: STYLES.btn, onClick: onTest, disabled: testing },
-          testing ? '翻訳テスト中...' : '現在の口調で翻訳テストを実行'
+          testing ? 'Testing...' : 'Test Translation'
         ),
-        h('button', { style: STYLES.btn, onClick: onClearHistory }, '英語履歴キャッシュをクリア')
+        h('button', { style: STYLES.btn, onClick: onClearHistory }, 'Clear English History Cache')
       ),
       testResult && h('div', { style: testResult.err ? STYLES.noticeErr : STYLES.notice }, testResult.text)
     ),
     h(
       'section',
       { style: STYLES.card },
-      h('h3', { style: STYLES.cardTitle }, '翻訳モデル接続設定'),
+      h('h3', { style: STYLES.cardTitle }, 'Translator Endpoint'),
       h(
         'div',
         { style: STYLES.grid },
         h(
           'div',
           { style: STYLES.field },
-          h('label', { style: STYLES.label }, '翻訳エンドポイント URL (OpenAI 互換 /v1)'),
+          h('label', { style: STYLES.label }, 'Endpoint URL (OpenAI-compatible /v1)'),
           h('input', {
             style: STYLES.input,
             type: 'text',
@@ -419,7 +419,7 @@ function EnJaRelaySettings({ ctx }) {
         h(
           'div',
           { style: STYLES.field },
-          h('label', { style: STYLES.label }, '翻訳モデル名'),
+          h('label', { style: STYLES.label }, 'Translator Model'),
           h('input', {
             style: STYLES.input,
             type: 'text',
@@ -431,19 +431,19 @@ function EnJaRelaySettings({ ctx }) {
         h(
           'div',
           { style: STYLES.field },
-          h('label', { style: STYLES.label }, '翻訳 API キー（.env に保存）'),
+          h('label', { style: STYLES.label }, 'API Key (stored via Hermes .env)'),
           h('input', {
             style: STYLES.input,
             type: 'password',
             value: newApiKey,
-            placeholder: apiKeyConfigured ? '設定済み（変更時のみ入力）' : '未設定（認証不要なら空欄）',
+            placeholder: apiKeyConfigured ? 'Configured (enter to replace)' : 'Optional (leave empty if not required)',
             onChange: e => setNewApiKey(e.target.value),
           })
         ),
         h(
           'div',
           { style: STYLES.field },
-          h('label', { style: STYLES.label }, '出力言語'),
+          h('label', { style: STYLES.label }, 'Target Language'),
           h('input', {
             style: STYLES.input,
             type: 'text',
@@ -454,7 +454,7 @@ function EnJaRelaySettings({ ctx }) {
         h(
           'div',
           { style: STYLES.field },
-          h('label', { style: STYLES.label }, 'タイムアウト（秒）'),
+          h('label', { style: STYLES.label }, 'Timeout (seconds)'),
           h('input', {
             style: STYLES.input,
             type: 'number',
@@ -479,7 +479,7 @@ function EnJaRelaySettings({ ctx }) {
         h(
           'div',
           { style: STYLES.field },
-          h('label', { style: STYLES.label }, '最大出力トークン数'),
+          h('label', { style: STYLES.label }, 'Max Output Tokens'),
           h('input', {
             style: STYLES.input,
             type: 'number',
@@ -492,17 +492,17 @@ function EnJaRelaySettings({ ctx }) {
     h(
       'section',
       { style: STYLES.card },
-      h('h3', { style: STYLES.cardTitle }, '直近の動作ログ（最新20件）'),
+      h('h3', { style: STYLES.cardTitle }, 'Recent Activity Logs (Latest 20)'),
       h(
         'div',
         { style: STYLES.logList },
         logs.length === 0
-          ? h('div', { style: STYLES.sub }, 'まだログはありません。')
+          ? h('div', { style: STYLES.sub }, 'No log entries yet.')
           : logs.map((item, idx) => {
               const summary =
                 item.action === 'translated'
-                  ? `翻訳完了 | ${item.latency_s}秒 | 口調指定=${Boolean(item.custom_style)} | フォールバック=${Boolean(item.fallback)}`
-                  : `${item.action} | 指示=${item.identity_mode || '-'} | SOUL無視=${Boolean(item.soul_replaced)} | 英語履歴復元=${item.restored_count || 0}件`
+                  ? `translated | ${item.latency_s}s | custom_style=${Boolean(item.custom_style)} | fallback=${Boolean(item.fallback)}`
+                  : `${item.action} | identity=${item.identity_mode || '-'} | soul_replaced=${Boolean(item.soul_replaced)} | restored_en=${item.restored_count || 0}`
               return h(
                 'div',
                 { style: STYLES.logItem, key: idx },
@@ -518,7 +518,7 @@ function EnJaRelaySettings({ ctx }) {
 export default {
   id: 'en-ja-relay',
   name: 'EN-JA Relay',
-  description: '英語推論・英語履歴復元と日本語翻訳リレーの専用設定画面（大きなプロンプト入力欄・翻訳テスト付き）',
+  description: 'Settings page for English reasoning, history replay, split prompts, and translation testing.',
   register(ctx) {
     ctx.registerSettingsPage?.({
       id: 'main',
