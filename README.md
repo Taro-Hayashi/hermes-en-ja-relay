@@ -42,9 +42,16 @@ At minimum, configure `translator_url` (an OpenAI-compatible `/v1` base URL) and
 
 ### Desktop / Web UI
 
-1. Open **Capabilities → Plugins** and install the plugin (or use **Install from Git** with `https://github.com/Taro-Hayashi/hermes-en-ja-relay.git`).
-2. Search for `en-ja-relay` in **Capabilities → Plugins** and turn it **On**.
-3. Open **Settings → Plugins → EN-JA Relay** to configure the translation endpoint, edit multi-line split prompts, run a translation test, and view recent logs.
+1. Install `en-ja-relay` from **Hermes Market** (or via CLI / **Install from Git** using `https://github.com/Taro-Hayashi/hermes-en-ja-relay.git`).
+2. Open **Agents** in the left sidebar, select the target agent, and open **Plugins**.
+
+![Open Plugins under Agents](img/ui-agent-plugins.jpg)
+
+3. Turn **en-ja-relay** **On**, then click the settings icon next to the toggle to configure the plugin.
+
+![Enable en-ja-relay and open plugin settings](img/ui-plugin-settings-entry.jpg)
+
+4. To use the dedicated settings page with multi-line split prompt editors, a translation test button, and activity logs, open **Settings → Advanced → Plugins → EN-JA Relay** (or **Settings → Plugins → EN-JA Relay** in Classic UI) while the target profile is active.
 
 ![EN-JA Relay settings page](img/settings-ui.png)
 
