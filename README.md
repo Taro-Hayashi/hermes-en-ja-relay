@@ -13,7 +13,7 @@ Left: without plugin. Right: with `en-ja-relay` enabled.
 ## Features
 
 - **Final-reply-only translation**: Uses `transform_llm_output` with `hold_stream=True` so intermediate tool calls stay untouched and only the finished response is sent to the translation model.
-- **English assistant history replay**: Uses `llm_request` middleware to replace prior translated assistant messages with their saved English originals before sending follow-up turns to the main model, keeping user messages untouched.
+- **English assistant history replay**: Uses `llm_request` middleware to replace prior translated assistant messages with their saved English originals from the current session, keeping user messages untouched.
 - **Code block preservation**: Masks fenced code blocks (```` ``` ````) with placeholders before translation and restores them verbatim afterward (falls back to full translation if any placeholder is dropped).
 - **Split prompts & `SOUL.md` separation**:
   - **Main model prompt** (`main_prompt`): Behavior and execution rules in English. When `ignore_soul_md` is enabled (default), the active profile's `SOUL.md` is replaced in the outgoing prompt without modifying `SOUL.md` on disk.
@@ -62,7 +62,7 @@ At minimum, configure `translator_url` (an OpenAI-compatible `/v1` base URL) and
 | `translator_url` | `str` | `""` | OpenAI-compatible `/v1` API base URL (e.g. `http://127.0.0.1:8002/v1`) |
 | `translator_model` | `str` | `""` | Model ID on the translation endpoint (e.g. `gemma4-12b-qat-q4`) |
 | `translator_api_key` | `secret` | `""` | Optional Bearer API key (`EN_JA_RELAY_TRANSLATOR_API_KEY`, managed by Hermes) |
-| `translator_timeout` | `float` | `120.0` | HTTP request timeout in seconds |
+| `translator_timeout` | `float` | `120.0` | Translation timeout in seconds, also limited by Hermes's hook timeout for chat replies |
 | `translator_temperature` | `float` | `0.2` | Sampling temperature for translation |
 | `translator_max_tokens` | `int` | `3072` | Maximum output tokens per translation call |
 | `target_language` | `str` | `"Japanese"` | Target output language |
@@ -110,7 +110,7 @@ Logs are written to `<HERMES_HOME>/logs/en-ja-relay.jsonl`.
 ## Behavior & Security Disclosures
 
 - **Network requests**: Sends each finished assistant reply (with fenced code blocks replaced by placeholders, or the full reply on placeholder-restore fallback) to the user-configured `http://` or `https://` `translator_url/chat/completions` endpoint using Hermes's `open_credentialed_url` helper. Manual tests from the settings UI send a short test sentence to the same endpoint. No telemetry, analytics, or external endpoints are contacted by default.
-- **Stream holding**: Registers `transform_llm_output` with `hold_stream=True`, which buffers streaming output until translation finishes so the user only sees the translated final reply.
+- **Stream holding**: Registers `transform_llm_output` with `hold_stream=True`, which buffers streaming output until the relay can return the translated reply. If the translator is unset, the original English reply is delivered as-is; if translation fails or times out, the original English reply is delivered with a one-line translation-failed note. The relay reserves time to return that reply before Hermes's `plugins.hook_callback_timeout` expires.
 - **Prompt & `SOUL.md` reads**: When `ignore_soul_md` is `true`, reads `<HERMES_HOME>/SOUL.md` read-only to replace that section in the outgoing main-model system prompt. `SOUL.md` is never modified or deleted.
 - **Local storage**: Stores translated-text SHA-256 hashes and corresponding English replies in `<HERMES_HOME>/plugin-data/en-ja-relay/history_map.sqlite3` (capped at 5,000 rows, clearable from the UI), optional prompt files under `<HERMES_HOME>/plugin-data/en-ja-relay/`, and redacted activity logs in `<HERMES_HOME>/logs/en-ja-relay.jsonl`.
 - **Credentials**: The optional `translator_api_key` is stored via Hermes's credential flow (`EN_JA_RELAY_TRANSLATOR_API_KEY`) and read exclusively through `agent.secret_scope.get_secret()`.
@@ -129,7 +129,7 @@ hermes plugins enable en-ja-relay
 hermes plugins config en-ja-relay
 ```
 
-最低限 `translator_url`（OpenAI 互換の `/v1` URL）と `translator_model`（モデル ID）を設定してください。API キーが必要な場合のみ `translator_api_key` を設定します。
+翻訳するには `translator_url`（OpenAI 互換の `/v1` URL）と `translator_model`（モデル ID）を設定してください。API キーが必要な場合のみ `translator_api_key` を設定します。翻訳先が未設定の場合は元の英語の応答をそのまま表示し、翻訳に失敗した場合は元の英語の応答に1行の翻訳失敗注記を付けて表示します。
 
 ### 既存の `SOUL.md` がある場合の移行目安
 

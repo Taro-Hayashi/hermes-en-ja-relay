@@ -5,13 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
+from contextvars import copy_context
+from http.client import HTTPException
 from pathlib import Path
+from threading import BoundedSemaphore, Thread
 from typing import Any, Optional
+from urllib.error import HTTPError
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +26,9 @@ _DB_FILENAME = "history_map.sqlite3"
 _CODE_FENCE_RE = re.compile(r"```[^\n]*\n[\s\S]*?```")
 _MAX_ROWS = 5000
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+# Limit requests that can outlive the reply deadline (for example, a stalled DNS lookup).
+_TRANSLATOR_SLOTS = BoundedSemaphore(8)
+_TRANSLATION_FAILED_NOTE = "[en-ja-relay: translation failed]"
 
 _ENGLISH_RULE_MARKER = "[en-ja-relay:english-output-rule]"
 _ENGLISH_SYSTEM_RULE = (
@@ -274,16 +283,13 @@ def _open_db() -> sqlite3.Connection:
         )
         """
     )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_translations_hash ON translations(ja_hash, created_at DESC)"
-    )
     return conn
 
 
 def _store_mapping(session_id: str, translated_text: str, en_text: str) -> None:
     tr_norm = translated_text.strip()
     en_norm = en_text.strip()
-    if not tr_norm or not en_norm:
+    if not session_id or not tr_norm or not en_norm:
         return
     try:
         conn = _open_db()
@@ -297,7 +303,7 @@ def _store_mapping(session_id: str, translated_text: str, en_text: str) -> None:
                     en_text = excluded.en_text,
                     created_at = excluded.created_at
                 """,
-                (session_id or "", _text_hash(tr_norm), en_text, now),
+                (session_id, _text_hash(tr_norm), en_text, now),
             )
             conn.execute(
                 """
@@ -317,22 +323,15 @@ def _store_mapping(session_id: str, translated_text: str, en_text: str) -> None:
 
 def _lookup_english(session_id: str, translated_text: str) -> Optional[str]:
     tr_norm = translated_text.strip()
-    if not tr_norm or not _db_path().is_file():
+    if not session_id or not tr_norm or not _db_path().is_file():
         return None
     h = _text_hash(tr_norm)
     try:
         conn = _open_db()
         try:
-            if session_id:
-                row = conn.execute(
-                    "SELECT en_text FROM translations WHERE session_id = ? AND ja_hash = ? LIMIT 1",
-                    (session_id, h),
-                ).fetchone()
-                if row:
-                    return str(row[0])
             row = conn.execute(
-                "SELECT en_text FROM translations WHERE ja_hash = ? ORDER BY created_at DESC LIMIT 1",
-                (h,),
+                "SELECT en_text FROM translations WHERE session_id = ? AND ja_hash = ?",
+                (session_id, h),
             ).fetchone()
             return str(row[0]) if row else None
         finally:
@@ -423,8 +422,6 @@ def _call_translator(text: str, cfg: dict[str, Any]) -> str:
     timeout = float(cfg.get("translator_timeout") or 120.0)
     temperature = float(cfg.get("translator_temperature") or 0.2)
     max_tokens = int(cfg.get("translator_max_tokens") or 3072)
-    if not raw_url.strip() or not model:
-        raise RuntimeError("en-ja-relay: translator_url or translator_model is not configured")
     base_url = _validate_endpoint_url(raw_url)
 
     body = {
@@ -445,9 +442,70 @@ def _call_translator(text: str, cfg: dict[str, Any]) -> str:
         data=json.dumps(body).encode("utf-8"),
         headers=headers,
     )
-    with _open_url(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return (data["choices"][0]["message"].get("content") or "").strip()
+    try:
+        with _open_url(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except HTTPError as exc:
+        exc.close()
+        raise
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("en-ja-relay: invalid translation response") from exc
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("en-ja-relay: translation response has no text")
+    return content.strip()
+
+
+def _translation_budget(cfg: dict[str, Any]) -> float:
+    timeout = cfg["translator_timeout"] or _DEFAULTS["translator_timeout"]
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("en-ja-relay: invalid translator_timeout")
+
+    hook_timeout = 30.0  # Hermes's default plugins.hook_callback_timeout.
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        plugins = (load_config_readonly() or {}).get("plugins") or {}
+        configured = float(plugins.get("hook_callback_timeout", hook_timeout))
+        if configured == 0:
+            return timeout
+        if configured > 0:
+            hook_timeout = min(configured, 600.0)  # Hermes's maximum.
+    except (ImportError, AttributeError, TypeError, ValueError):
+        pass
+
+    # Leave time for Hermes to receive the result before it withholds the reply.
+    return min(timeout, hook_timeout - min(1.0, hook_timeout / 2))
+
+
+def _translate_before_deadline(
+    text: str, masked: str, blocks: list[str], cfg: dict[str, Any], deadline: float,
+) -> tuple[str, bool]:
+    def translate(source: str) -> str:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("en-ja-relay: translation deadline exceeded")
+        return _call_translator(source, {**cfg, "translator_timeout": remaining})
+
+    def run() -> None:
+        try:
+            restored, ok = _restore_code_blocks(translate(masked), blocks)
+            result.set_result((restored if ok else translate(text), not ok))
+        except Exception as exc:
+            result.set_exception(exc)
+        finally:
+            _TRANSLATOR_SLOTS.release()
+
+    if not _TRANSLATOR_SLOTS.acquire(blocking=False):
+        raise TimeoutError("en-ja-relay: translator busy")
+    result: Future[tuple[str, bool]] = Future()
+    try:
+        Thread(target=copy_context().run, args=(run,), daemon=True).start()
+    except RuntimeError as exc:
+        _TRANSLATOR_SLOTS.release()
+        raise OSError("en-ja-relay: could not start translation") from exc
+    return result.result(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def _append_log(entry: dict) -> None:
@@ -576,23 +634,33 @@ def on_llm_request(**kwargs: Any) -> Optional[dict[str, Any]]:
 
 
 def on_transform_llm_output(**kwargs: Any) -> Optional[str]:
+    t0 = time.monotonic()
     text = kwargs.get("response_text") or ""
     if not isinstance(text, str) or not text.strip():
         return None
 
     cfg = load_effective_settings()
-    session_id = str(kwargs.get("session_id") or "")
-    t0 = time.perf_counter()
-    masked, blocks = _extract_code_blocks(text)
-    translated = _call_translator(masked, cfg)
-    restored, ok = _restore_code_blocks(translated, blocks)
-    fallback = False
-    if not ok:
-        restored = _call_translator(text, cfg)
-        fallback = True
-    dt = round(time.perf_counter() - t0, 3)
+    if not cfg["translator_url"].strip() or not cfg["translator_model"].strip():
+        return None
 
-    if restored and cfg.get("restore_english_history", True):
+    session_id = str(kwargs.get("session_id") or "")
+    masked, blocks = _extract_code_blocks(text)
+    try:
+        deadline = t0 + _translation_budget(cfg)
+        restored, fallback = _translate_before_deadline(text, masked, blocks, cfg, deadline)
+    except (OSError, HTTPException, ValueError, FuturesTimeoutError) as exc:
+        _append_log(
+            {
+                "ts": time.time(),
+                "action": "translation_failed",
+                "session_id": session_id,
+                "error_type": type(exc).__name__,
+            }
+        )
+        return f"{text.rstrip()}\n\n{_TRANSLATION_FAILED_NOTE}"
+    dt = round(time.monotonic() - t0, 3)
+
+    if cfg.get("restore_english_history", True):
         _store_mapping(session_id, restored, text)
 
     _append_log(
@@ -609,7 +677,7 @@ def on_transform_llm_output(**kwargs: Any) -> Optional[str]:
             "src_preview": _redact_text(text[:240]),
         }
     )
-    return restored or None
+    return restored
 
 
 def register(ctx: Any) -> None:

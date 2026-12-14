@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import tempfile
 import time
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
+from threading import Event
 from unittest import mock
+from urllib.error import HTTPError, URLError
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,9 +70,6 @@ class TestEnJaRelay(unittest.TestCase):
                 PRIMARY KEY (session_id, ja_hash)
             )
             """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_translations_hash ON translations(ja_hash, created_at DESC)"
         )
         return conn
 
@@ -133,6 +134,135 @@ class TestEnJaRelay(unittest.TestCase):
         self.assertEqual(msgs[2]["content"], "This is a test answer.")
         self.assertEqual(msgs[3]["content"], "続きを教えて")
         self.assertIn(self.mod._ENGLISH_RULE_MARKER, msgs[0]["content"])
+
+    def test_history_lookup_is_scoped_to_session(self) -> None:
+        translated = "了解しました。"
+        self.mod._store_mapping("session-a", translated, "Understood.")
+        self.mod._store_mapping("session-b", translated, "Got it.")
+        self.mod._store_mapping("", translated, "OK.")
+
+        self.assertEqual(self.mod._lookup_english("session-a", translated), "Understood.")
+        self.assertEqual(self.mod._lookup_english("session-b", translated), "Got it.")
+        self.assertIsNone(self.mod._lookup_english("session-c", translated))
+        self.assertIsNone(self.mod._lookup_english("", translated))
+
+    def test_transform_passes_through_when_translator_is_unconfigured(self) -> None:
+        for url, model in (("", ""), (" ", "translator"), ("http://localhost/v1", " ")):
+            with (
+                self.subTest(url=url, model=model),
+                mock.patch.object(
+                    self.mod,
+                    "_read_profile_plugin_settings",
+                    return_value={"translator_url": url, "translator_model": model},
+                ),
+                mock.patch.object(self.mod, "_call_translator") as translate,
+            ):
+                self.assertIsNone(self.mod.on_transform_llm_output(response_text="Original reply."))
+                translate.assert_not_called()
+
+    def test_transform_returns_original_on_translator_errors(self) -> None:
+        original = "Original reply.\n\n```python\nprint('hi')\n```\n"
+        expected = f"{original.rstrip()}\n\n{self.mod._TRANSLATION_FAILED_NOTE}"
+        settings = {"translator_url": "http://localhost/v1", "translator_model": "translator"}
+        invalid_responses = (
+            b"<html>Error</html>",
+            b'{"error": {"message": "failed"}}',
+            b'{"choices": []}',
+            b'{"choices": [{"message": null}]}',
+            b'{"choices": [{"message": {"content": 42}}]}',
+            b'{"choices": [{"message": {"content": " "}}]}',
+        )
+        for payload in invalid_responses:
+            with self.subTest(payload=payload):
+                with (
+                    mock.patch.object(self.mod, "_read_profile_plugin_settings", return_value=settings),
+                    mock.patch.object(self.mod, "_open_url") as open_url,
+                    mock.patch.object(self.mod, "_store_mapping") as store_mapping,
+                ):
+                    open_url.return_value.__enter__.return_value.read.return_value = payload
+                    self.assertEqual(self.mod.on_transform_llm_output(response_text=original), expected)
+                    store_mapping.assert_not_called()
+
+        network_errors = (
+            URLError("offline"),
+            HTTPError("http://localhost/v1", 503, "Unavailable", {}, None),
+            TimeoutError(),
+            IncompleteRead(b""),
+        )
+        for error in network_errors:
+            with (
+                self.subTest(error=error),
+                mock.patch.object(self.mod, "_read_profile_plugin_settings", return_value=settings),
+                mock.patch.object(self.mod, "_open_url", side_effect=error),
+            ):
+                self.assertEqual(self.mod.on_transform_llm_output(response_text=original), expected)
+
+        class LegacyFuturesTimeout(Exception):
+            pass
+
+        with (
+            mock.patch.object(self.mod, "_read_profile_plugin_settings", return_value=settings),
+            mock.patch.object(self.mod, "FuturesTimeoutError", LegacyFuturesTimeout),
+            mock.patch.object(self.mod, "_translate_before_deadline", side_effect=LegacyFuturesTimeout()),
+        ):
+            self.assertEqual(self.mod.on_transform_llm_output(response_text=original), expected)
+
+    def test_transform_returns_original_on_retry_error(self) -> None:
+        original = "Example:\n\n```python\nprint('hi')\n```"
+        expected = f"{original.rstrip()}\n\n{self.mod._TRANSLATION_FAILED_NOTE}"
+        settings = {"translator_url": "http://localhost/v1", "translator_model": "translator"}
+        with (
+            mock.patch.object(self.mod, "_read_profile_plugin_settings", return_value=settings),
+            mock.patch.object(
+                self.mod, "_call_translator", side_effect=["例です。", URLError("offline")],
+            ) as translate,
+            mock.patch.object(self.mod, "_store_mapping") as store_mapping,
+        ):
+            self.assertEqual(self.mod.on_transform_llm_output(response_text=original), expected)
+            self.assertEqual(translate.call_count, 2)
+            store_mapping.assert_not_called()
+
+    def test_transform_returns_original_before_stalled_request_finishes(self) -> None:
+        release = Event()
+        finished = Event()
+        original = "Original reply."
+        expected = f"{original.rstrip()}\n\n{self.mod._TRANSLATION_FAILED_NOTE}"
+        settings = {"translator_url": "http://localhost/v1", "translator_model": "translator"}
+
+        def stalled_request(*args, **kwargs):
+            try:
+                release.wait(5)
+                return "翻訳結果。"
+            finally:
+                finished.set()
+
+        with (
+            mock.patch.object(self.mod, "_read_profile_plugin_settings", return_value=settings),
+            mock.patch.object(self.mod, "_translation_budget", return_value=0.25),
+            mock.patch.object(self.mod, "_call_translator", side_effect=stalled_request),
+            mock.patch.object(self.mod, "_store_mapping") as store_mapping,
+        ):
+            try:
+                self.assertEqual(self.mod.on_transform_llm_output(response_text=original), expected)
+                self.assertFalse(finished.is_set())
+                store_mapping.assert_not_called()
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(2))
+
+    def test_transform_preserves_code_and_stores_translation_on_success(self) -> None:
+        code = "```python\nprint('hi')\n```"
+        original = f"Example:\n\n{code}"
+        settings = {"translator_url": "http://localhost/v1", "translator_model": "translator"}
+        with (
+            mock.patch.object(self.mod, "_read_profile_plugin_settings", return_value=settings),
+            mock.patch.object(self.mod, "_open_url") as open_url,
+        ):
+            response = {"choices": [{"message": {"content": "例です。\n\n[[CODE_BLOCK_0]]"}}]}
+            open_url.return_value.__enter__.return_value.read.return_value = json.dumps(response).encode("utf-8")
+            translated = self.mod.on_transform_llm_output(response_text=original, session_id="session-a")
+        self.assertEqual(translated, f"例です。\n\n{code}")
+        self.assertEqual(self.mod._lookup_english("session-a", translated), original)
 
     def test_translator_prompt_neutral_vs_custom(self) -> None:
         neutral = self.mod._build_translator_system_prompt({"target_language": "Japanese", "translator_prompt": ""})
