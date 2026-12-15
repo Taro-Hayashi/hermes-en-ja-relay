@@ -22,10 +22,12 @@ Left: without plugin. Right: with `en-ja-relay` enabled.
 
 ## Installation
 
+Available on [Hermes Marketplace](https://hermesagent.com/marketplace/en-ja-relay).
+
 ### CLI
 
 ```bash
-hermes plugins install Taro-Hayashi/hermes-en-ja-relay
+hermes plugins install en-ja-relay
 hermes plugins enable en-ja-relay
 hermes plugins config en-ja-relay
 ```
@@ -33,7 +35,7 @@ hermes plugins config en-ja-relay
 To install into a specific profile (for example `my-profile`):
 
 ```bash
-hermes -p my-profile plugins install Taro-Hayashi/hermes-en-ja-relay
+hermes -p my-profile plugins install en-ja-relay
 hermes -p my-profile plugins enable en-ja-relay
 hermes -p my-profile plugins config en-ja-relay
 ```
@@ -42,7 +44,7 @@ At minimum, configure `translator_url` (an OpenAI-compatible `/v1` base URL) and
 
 ### Desktop / Web UI
 
-1. Install `en-ja-relay` from **Hermes Market** (or via CLI / **Install from Git** using `https://github.com/Taro-Hayashi/hermes-en-ja-relay.git`).
+1. Install `en-ja-relay` from [Hermes Marketplace](https://hermesagent.com/marketplace/en-ja-relay) (via **Install in Hermes** or the in-app **Hermes Market**), or use CLI / **Install from Git** (`https://github.com/Taro-Hayashi/hermes-en-ja-relay.git`).
 2. Open **Agents** in the left sidebar, select the target agent, and open **Plugins**.
 
 ![Open Plugins under Agents](img/ui-agent-plugins.jpg)
@@ -121,10 +123,12 @@ Logs are written to `<HERMES_HOME>/logs/en-ja-relay.jsonl`.
 
 メインモデルの思考・ツール実行・過去応答履歴を英語のまま維持し、最終応答のみを別の OpenAI 互換モデル（例: Gemma 4）で自然な日本語へ翻訳する Hermes Agent プラグインです。
 
-### 導入（CLI）
+### 導入
+
+[Hermes Marketplace](https://hermesagent.com/marketplace/en-ja-relay) の **Install in Hermes**（またはアプリ内の **Hermes Market**）から導入するか、CLI で以下を実行します。
 
 ```bash
-hermes plugins install Taro-Hayashi/hermes-en-ja-relay
+hermes plugins install en-ja-relay
 hermes plugins enable en-ja-relay
 hermes plugins config en-ja-relay
 ```
